@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Hybrid coordinator guard (side-by-side pilot copy; does NOT replace coord 0.1.0).
+
+Usage: coord_guard_hybrid.py claude|codex|antigravity|gemini
+
+Additions over coord 0.1.0 coord_guard.py:
+  1. Expiring unlocks: `coord unlock 30m: <reason>` (default 30m if omitted; supports Nm/Nh).
+     Logs timestamp, session, expiry, and reason to STATE_DIR/unlocks.log (never edits BOARD.md).
+     Automatically re-locks once expired or on a new `/coord` prompt.
+  2. Wake counter (`<sid>.wakes`) while locked: injects a gentle snapshot reminder at wake 12-14
+     and a compact/hand-off reminder at wake 15+.
+"""
+from datetime import datetime, timezone
+import fnmatch
+import json
+import os
+import re
+import shlex
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.environ.get("COORD_GUARD_DIR") or os.path.join(HOME, ".local/share/coord/guard")
+UNLOCK_LOG = os.path.join(STATE_DIR, "unlocks.log")
+DEFAULT_UNLOCK_SECONDS = 30 * 60
+WAKE_WARN = 12
+WAKE_STOP = 15
+
+MESSAGE = (
+    "Coordinator chat: do not do worker jobs here. Dispatch a worker, then read its receipt. "
+    "For one tiny direct override, the owner can type: coord unlock 30m: <reason>"
+)
+
+EDIT_TOOLS = {
+    "Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "write_file", "edit_file",
+    "replace", "write_to_file", "replace_file_content", "multi_replace_file_content",
+}
+SHELL_TOOLS = {"Bash", "shell", "exec_command", "run_command", "run_shell_command"}
+PATH_KEYS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath", "FilePath", "target_file")
+
+START = re.compile(r"^(?:\[\$coord\]\([^)]*\)|[/$]coord(?![\w./-]))", re.I)
+UNLOCK = re.compile(
+    r"^[/$]?coord[ -]unlock(?:\s+(\d+)\s*([mh]))?(?:\s*:\s*(.*))?$",
+    re.I,
+)
+PASTE_TAG = re.compile(r"^\s*<pasted_content[^>]*>\s*")
+
+
+# ---------------------------------------------------------------- state
+
+def state_path(sid, suffix=""):
+    return os.path.join(STATE_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120] + suffix)
+
+
+def read_state(sid, suffix=""):
+    try:
+        with open(state_path(sid, suffix), encoding="utf-8") as f:
+            return f.read(128).strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def write_state(sid, value, suffix=""):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = state_path(sid, f".tmp{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(value)
+    os.replace(tmp, state_path(sid, suffix))
+
+
+def log_unlock(sid, duration_s, expires_at, reason):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    entry = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "session_id": sid,
+        "duration_seconds": duration_s,
+        "expires_at": datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat(timespec="seconds"),
+        "reason": (reason or "").strip()[:240],
+    }
+    with open(UNLOCK_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def effective_mode(sid, now=None):
+    """Returns 'locked', 'unlocked', or '' (not a coord session). Auto-relocks expired unlocks."""
+    raw = read_state(sid)
+    if not raw:
+        return ""
+    if raw == "locked":
+        return "locked"
+    if raw.startswith("unlocked:"):
+        now_ts = time.time() if now is None else now
+        try:
+            exp = float(raw.split(":", 1)[1])
+        except ValueError:
+            write_state(sid, "locked")
+            return "locked"
+        if now_ts >= exp:
+            write_state(sid, "locked")
+            return "locked"
+        return "unlocked"
+    return raw
+
+
+def parse_unlock(prompt):
+    m = UNLOCK.match(prompt.strip())
+    if not m:
+        return None
+    qty, unit, reason = m.group(1), m.group(2), m.group(3)
+    if qty and unit:
+        seconds = int(qty) * (3600 if unit.lower() == "h" else 60)
+    else:
+        seconds = DEFAULT_UNLOCK_SECONDS
+    seconds = max(60, min(seconds, 4 * 3600))  # clamp 1m..4h
+    return seconds, (reason or "unspecified").strip()
+
+
+def bump_wake(sid):
+    n = int(read_state(sid, ".wakes") or 0) + 1
+    write_state(sid, str(n), ".wakes")
+    return n
+
+
+def wake_note(n):
+    if n >= WAKE_STOP:
+        return (
+            f"Context heavy (wake {n}): run snapshot.py now. "
+            "If workers are still running here, compact after snapshot. "
+            "If idle, hand off to a fresh /coord chat from HANDOFF.md."
+        )
+    if n >= WAKE_WARN:
+        return f"Snapshot due (wake {n}): run snapshot.py before your next dispatch batch."
+    return ""
+
+
+def on_prompt(sid, prompt, now=None):
+    """Only the owner's prompt reaches this. Returns (status, note)."""
+    if not isinstance(prompt, str):
+        return "", ""
+    parsed = parse_unlock(prompt)
+    if parsed and effective_mode(sid, now=now):
+        duration_s, reason = parsed
+        now_ts = time.time() if now is None else now
+        exp = now_ts + duration_s
+        write_state(sid, f"unlocked:{exp:.0f}")
+        log_unlock(sid, duration_s, exp, reason)
+        mins = round(duration_s / 60)
+        return "unlocked", f"Coordinator guard lifted for {mins}m (reason: {reason}). Auto-relocks on expiry or next /coord."
+    if START.match(PASTE_TAG.sub("", prompt).lstrip()):
+        was_locked = effective_mode(sid, now=now) == "locked"
+        write_state(sid, "locked")
+        if not was_locked:
+            write_state(sid, "0", ".wakes")
+            return "locked", ""
+        n = bump_wake(sid)
+        return "locked", wake_note(n)
+    if effective_mode(sid, now=now) == "locked":
+        n = bump_wake(sid)
+        return "locked", wake_note(n)
+    return "", ""
+
+
+# ---------------------------------------------------------------- what a coordinator may write
+
+def resolve(path, cwd):
+    return os.path.realpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(path)))
+
+
+def under(path, root):
+    root = os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def is_record(path, cwd):
+    p = resolve(path, cwd)
+    if under(p, STATE_DIR):
+        return False
+    parts = p.split(os.sep)
+    name = parts[-1]
+    if ".coord" in parts:
+        return True
+    if (re.match(r"(COORD[\w.-]*|BOARD|HANDOFF|CHARTER|DECISIONS?|PROJECT|BRIEFING|KICKOFF|[\w-]*BRIEF)\.md$", name)
+            or re.match(r"plan(-[\w-]+)?\.json$", name)):
+        return True
+    if "assignments" in parts[:-1] and name.endswith(".md"):
+        return True
+    if name.endswith(".md") and {"handoffs", "memory", "memories", "boards"} & set(parts[:-1]):
+        return True
+    for root in (".local/share/coord", ".claude/plans"):
+        if under(p, os.path.join(HOME, root)):
+            return True
+    if fnmatch.fnmatch(p, os.path.join(os.path.realpath(HOME), ".gemini/antigravity*/brain/*.md")):
+        return True
+    return bool(re.match(r"/private/tmp/claude-\d+/.*/scratchpad/.*\.(md|txt|json)$", p))
+
+
+def patch_paths(text):
+    return re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$", text, re.M)
+
+
+def edit_allowed(tool, args, cwd):
+    if tool == "apply_patch":
+        paths = patch_paths(str(args.get("command") or args.get("input") or args.get("patch") or ""))
+    else:
+        paths = [args[k] for k in PATH_KEYS if isinstance(args.get(k), str)][:1]
+    return bool(paths) and all(is_record(p, cwd) for p in paths)
+
+
+# ---------------------------------------------------------------- shell commands
+
+def strip_heredocs(cmd):
+    out, end = [], None
+    for line in cmd.replace("\\\n", " ").split("\n"):
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            continue
+        if line.lstrip().startswith("#"):
+            continue
+        out.append(line)
+        m = re.search(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1", line)
+        if m:
+            end = m.group(2)
+    return "\n".join(out)
+
+
+def tokens(cmd):
+    lex = shlex.shlex(strip_heredocs(cmd), posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def scratch_target(target, cwd):
+    if target.isdigit() or target == "-" or "$" in target or target.startswith("/dev/"):
+        return True
+    p = resolve(target, cwd)
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    return under(p, "/tmp") or under(p, tmp) or is_record(target, cwd)
+
+
+def unwrap(words):
+    while words:
+        w = os.path.basename(words[0])
+        if re.match(r"^[A-Za-z_]\w*=", words[0]) or w in ("then", "do", "else", "if", "while", "!", "{", "$", "command", "exec"):
+            words = words[1:]
+        elif w in ("sudo", "env", "nohup", "time", "nice", "caffeinate", "timeout", "gtimeout", "xargs", "npx", "bunx", "stdbuf"):
+            words = words[1:]
+            while words and (words[0].startswith("-") or re.match(r"^(\d+[smh]?|[A-Za-z_]\w*=.*)$", words[0])):
+                words = words[1:]
+        elif w in ("uv", "poetry", "pipenv", "bundle") and words[1:2] in (["run"], ["exec"]):
+            words = words[2:]
+        else:
+            return words
+    return words
+
+
+RUNNERS = {
+    "pytest", "py.test", "tox", "nox", "jest", "vitest", "mocha", "rspec", "phpunit", "ctest", "tsc", "eslint",
+    "mypy", "ruff", "make", "gmake", "ninja", "xcodebuild", "gradle", "gradlew", "mvn", "twine",
+}
+SUBCOMMANDS = {
+    "cargo": {"build", "test", "run", "check", "clippy", "publish", "bench"},
+    "go": {"build", "test", "run", "vet"},
+    "swift": {"build", "test", "run"},
+    "docker": {"build", "push", "buildx"},
+    "netlify": {"deploy", "build"},
+    "wrangler": {"deploy", "publish"},
+    "firebase": {"deploy"},
+    "fly": {"deploy"},
+    "flyctl": {"deploy"},
+    "railway": {"up", "deploy"},
+    "terraform": {"apply", "destroy"},
+    "kubectl": {"apply", "delete"},
+    "cmake": {"--build"},
+    "vite": {"build"},
+    "next": {"build"},
+    "playwright": {"test"},
+    "node": {"--test"},
+}
+GIT_WRITES = {"commit", "push", "merge", "rebase", "cherry-pick", "revert", "am", "apply", "reset", "restore", "clean", "rm", "mv"}
+CHECK_SCRIPT = re.compile(r"^(test|check|verify|deploy|build|release)([_-][\w-]*)?\.(py|sh|js|mjs|ts)$|_test\.py$|\.test\.(js|ts|mjs)$")
+
+
+def denied_words(words, cwd, depth):
+    words = unwrap(words)
+    if not words:
+        return False
+    name, rest = os.path.basename(words[0]), words[1:]
+    plain = [a for a in rest if not a.startswith("-")]
+    if name in ("bash", "sh", "zsh", "eval"):
+        for i, a in enumerate(rest):
+            if name == "eval" or re.match(r"^-[a-z]*c$", a):
+                inner = " ".join(rest) if name == "eval" else (rest[i + 1] if i + 1 < len(rest) else "")
+                return depth < 3 and denied_command(inner, cwd, depth + 1)
+    if name == "git":
+        args = list(rest)
+        while args and args[0].startswith("-"):
+            args = args[2:] if args[0] in ("-C", "-c", "--git-dir", "--work-tree") else args[1:]
+        return bool(args) and args[0] in GIT_WRITES
+    if name == "gh":
+        return plain[:2] in (["pr", "create"], ["pr", "merge"], ["release", "create"], ["workflow", "run"])
+    if name in ("npm", "pnpm", "yarn", "bun"):
+        args = [a for a in plain if a not in ("run", "run-script")]
+        return bool(args) and bool(re.match(r"^(test|t|build|deploy|lint|check|typecheck|publish|release|e2e)([:_-].*)?$", args[0]))
+    if re.match(r"^python[\d.]*$", name):
+        if "-m" in rest:
+            mod = rest[rest.index("-m") + 1:][:1]
+            return bool(mod) and mod[0] in ("pytest", "unittest", "tox", "nox", "mypy", "ruff", "build", "twine")
+        script = plain[0] if plain else ""
+        return bool(CHECK_SCRIPT.search(os.path.basename(script))) or "tests" in script.split("/")[:-1]
+    if name in ("sed", "gsed", "perl"):
+        return any(re.match(r"^(-i|--in-place|-[a-z]*pi)", a) for a in rest)
+    if name == "tee":
+        return any(not scratch_target(a, cwd) for a in plain)
+    if name in RUNNERS:
+        return True
+    if name == "vercel":
+        return not plain or plain[0] in ("deploy", "build", "promote", "rollback") or "--prod" in rest
+    if name == "supabase":
+        return plain[:2] in (["db", "push"], ["functions", "deploy"])
+    if name == "az":
+        return "deploy" in plain or "deployment" in plain
+    if name == "func":
+        return "publish" in plain
+    if name in SUBCOMMANDS:
+        return any(a in SUBCOMMANDS[name] for a in rest[:2])
+    if name in ("source", "."):
+        return False
+    return bool(CHECK_SCRIPT.search(name)) and ("/" in words[0])
+
+
+def denied_command(cmd, cwd, depth=0):
+    if "coord/guard" in cmd and re.search(r"\b(rm|mv|cp|tee|truncate)\b|>", cmd):
+        return True
+    words, redirect = [], False
+    for t in tokens(cmd) + [";"]:
+        if redirect:
+            redirect = False
+            if not scratch_target(t, cwd):
+                return True
+        elif t and set(t) <= set("();<>|&\n"):
+            if ">" in t:
+                redirect = True
+                if words and words[-1].isdigit():
+                    words.pop()
+            elif "<" not in t:
+                if words[:1] == ["cd"] and len(words) > 1:
+                    cwd = resolve(words[1], cwd)
+                elif denied_words(words, cwd, depth):
+                    return True
+                words = []
+        else:
+            words.append(t)
+    return False
+
+
+# ---------------------------------------------------------------- one decision for every harness
+
+def refused(tool, args, cwd):
+    if tool in EDIT_TOOLS:
+        return not edit_allowed(tool, args, cwd)
+    if tool in SHELL_TOOLS:
+        cmd = args.get("command") or args.get("CommandLine") or ""
+        cmd = " ".join(map(shlex.quote, map(str, cmd))) if isinstance(cmd, list) else str(cmd)
+        return denied_command(cmd, args.get("Cwd") or args.get("workdir") or cwd)
+    if tool.startswith("mcp__t3") or tool.startswith("t3_"):
+        return any(isinstance(v, str) and UNLOCK.match(v.strip()) for v in args.values())
+    return False
+
+
+def handle(harness, d, now=None):
+    if harness == "antigravity":
+        return handle_antigravity(d, now=now)
+    sid = str(d.get("session_id") or "")
+    if not sid or d.get("agent_id"):
+        return None
+    event = d.get("hook_event_name") or ""
+    tool = str(d.get("tool_name") or "")
+    args = d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {}
+    if event in ("UserPromptSubmit", "BeforeAgent"):
+        _, note = on_prompt(sid, d.get("prompt"), now=now)
+        if note:
+            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}
+        return None
+    if harness == "gemini" and tool == "invoke_agent":
+        if effective_mode(sid, now=now):
+            n = int(read_state(sid, ".agents") or 0) + (1 if event == "BeforeTool" else -1)
+            write_state(sid, str(max(n, 0)), ".agents")
+        return None
+    if event not in ("PreToolUse", "BeforeTool"):
+        return None
+    if tool == "Skill" and str(args.get("skill") or "") in ("coord", "coord-hybrid") and not effective_mode(sid, now=now):
+        write_state(sid, "locked")
+        write_state(sid, "0", ".wakes")
+        return None
+    if effective_mode(sid, now=now) != "locked" or (harness == "gemini" and int(read_state(sid, ".agents") or 0) > 0):
+        return None
+    if not refused(tool, args, d.get("cwd")):
+        return None
+    if harness == "gemini":
+        return {"decision": "deny", "reason": MESSAGE}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": MESSAGE,
+        }
+    }
+
+
+def handle_antigravity(d, now=None):
+    sid = str(d.get("conversationId") or "")
+    root = d.get("rootConversationId")
+    if not sid or (root and root != sid):
+        return None
+    last_input = d.get("lastUserInput")
+    if isinstance(last_input, str) and last_input != read_state(sid, ".last"):
+        write_state(sid, last_input[:120], ".last")
+        on_prompt(sid, last_input, now=now)
+    call = d.get("toolCall")
+    if not isinstance(call, dict) or effective_mode(sid, now=now) != "locked":
+        return None
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    workspaces = d.get("workspacePaths") or [None]
+    if not refused(str(call.get("name") or ""), args, d.get("cwd") or workspaces[0]):
+        return None
+    return {"decision": "deny", "reason": MESSAGE}
+
+
+def main():
+    if os.environ.get("OFFICE_AGENT"):
+        return
+    harness = sys.argv[1] if len(sys.argv) > 1 else "claude"
+    out = None
+    raw = ""
+    try:
+        raw = sys.stdin.read()
+        out = handle(harness, json.loads(raw))
+    except Exception:
+        pass
+    if out is None and harness == "antigravity":
+        out = {"decision": "allow"} if '"toolCall"' in raw else {}
+    if out is not None:
+        print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

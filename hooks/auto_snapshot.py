@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Auto-snapshot hook and CLI for Hybrid Coord boards (side-by-side pilot).
+
+Usage:
+  auto_snapshot.py claude|codex|gemini|antigravity   # hook mode (reads JSON on stdin)
+  auto_snapshot.py --scan                            # one-shot scan (for launchd WatchPaths)
+
+What it does:
+  1. In hook mode, exits immediately (~1 ms) unless the session has a coord guard lock file.
+     Normal solo chats never touch the boards directory.
+  2. When a worker dispatch/completion tool runs (`delegate_task` or `task_status`), records
+     `<guard_dir>/<session_id>.last_dispatch`.
+  3. Scans `<boards_dir>/*/BOARD.md`. Only for boards where `BOARD.md` is newer than
+     `HANDOFF.md` (or `HANDOFF.md` is missing), runs `snapshot.py` atomically and collects
+     any validation warnings.
+  4. On `Stop` (or `PostToolUse` after a dispatch), if `.last_dispatch` is newer than every
+     `BOARD.md` mtime, returns a 1-line reminder to update `BOARD.md`.
+
+Never blocks a tool call; always exits 0 in hook mode.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BIN_DIR = HERE.parent / "bin"
+sys.path.insert(0, str(BIN_DIR if BIN_DIR.is_dir() else HERE))
+import snapshot  # noqa: E402
+
+HOME = Path.home()
+DISPATCH_TOOLS = {
+    "delegate_task",
+    "mcp__t3-code__delegate_task",
+    "invoke_subagent",
+    "task_create",
+}
+
+
+def state_dir():
+    return Path(os.environ.get("COORD_GUARD_DIR") or HOME / ".local/share/coord/guard")
+
+
+def boards_dir():
+    return Path(os.environ.get("COORD_BOARDS_DIR") or HOME / ".local/share/coord/boards")
+
+
+def session_file(sid, suffix=""):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120] + suffix
+    return state_dir() / safe
+
+
+def is_coord_session(sid):
+    if not sid:
+        return False
+    p = session_file(sid)
+    try:
+        val = p.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return False
+    return bool(val)
+
+
+def read_ts(path):
+    try:
+        return float(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError, UnicodeError):
+        return 0.0
+
+
+def write_ts(path, ts):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(f"{ts:.3f}", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+PARENT_LINE_RE = re.compile(r"^\s*-\s*\*\*Parent umbrella:\*\*\s*(.+?)\s*$", re.M)
+
+
+def parse_parent_umbrella(text):
+    m = PARENT_LINE_RE.search(text)
+    if not m:
+        return None
+    raw = m.group(1).strip().strip("`")
+    if raw.lower() in ("", "none", "n/a", "—", "-"):
+        return None
+    return Path(os.path.expanduser(raw))
+
+
+def render_rollup(parent_board, children):
+    now = time.strftime("%Y-%m-%d %H:%M %Z")
+    lines = [
+        "# ROLLUP",
+        "",
+        f"- Generated: {now}",
+        f"- Umbrella board: `{parent_board}`",
+        "- Auto-generated from child boards' `BOARD.md` / `HANDOFF.md` (read-only view).",
+        "",
+        "| Group | Doing | Review | Blocked | Todo | Done | Board modified | Handoff |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for c in children:
+        counts = c["counts"]
+        lines.append(
+            f"| {c['slug']} | {counts['Doing']} | {counts['Review']} | {counts['Blocked']} | "
+            f"{counts['Todo']} | {counts['Done']} | {c['board_modified']} | `{c['handoff_path']}` |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def scan_boards(bdir=None, reason="auto-snapshot"):
+    """Regenerate stale HANDOFF.md and umbrella ROLLUP.md files.
+
+    Returns (updated_paths, warnings, newest_board_mtime).
+    """
+    root = Path(bdir) if bdir is not None else boards_dir()
+    if not root.is_dir():
+        return [], [], 0.0
+
+    updated = []
+    all_warnings = []
+    newest_mtime = 0.0
+    children_by_parent = {}
+
+    for board_path in sorted(root.glob("*/BOARD.md")):
+        try:
+            bm = board_path.stat().st_mtime
+        except OSError:
+            continue
+        if bm > newest_mtime:
+            newest_mtime = bm
+
+        try:
+            text = board_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            all_warnings.append(f"{board_path.parent.name}: cannot read BOARD.md ({exc})")
+            continue
+
+        handoff_path = board_path.parent / "HANDOFF.md"
+        try:
+            hm = handoff_path.stat().st_mtime
+        except OSError:
+            hm = -1.0
+
+        sections = snapshot.parse_sections(text)
+        jobs, parse_warnings = snapshot.parse_jobs(sections.get("Jobs", ""))
+        warnings = snapshot.validate(sections, jobs, parse_warnings)
+
+        if hm < bm:
+            repos = snapshot.parse_repos_from_board(text)
+            content = snapshot.render(board_path, sections, jobs, warnings, repos, reason, 15, board_mtime=bm)
+            try:
+                snapshot.atomic_write(handoff_path, content)
+                updated.append(str(handoff_path))
+                hm = handoff_path.stat().st_mtime
+            except OSError as exc:
+                all_warnings.append(f"{board_path.parent.name}: cannot write HANDOFF.md ({exc})")
+            else:
+                for w in warnings:
+                    all_warnings.append(f"{board_path.parent.name}: {w}")
+
+        parent = parse_parent_umbrella(text)
+        if parent is not None and parent.parent.is_dir():
+            counts = {s: 0 for s in snapshot.STATUSES}
+            for job in jobs:
+                if job["status"] in counts:
+                    counts[job["status"]] += 1
+            bm_str = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(bm))
+            children_by_parent.setdefault(parent.resolve(), []).append(
+                {
+                    "slug": board_path.parent.name,
+                    "counts": counts,
+                    "board_modified": bm_str,
+                    "handoff_path": handoff_path,
+                    "mtime": max(bm, hm),
+                }
+            )
+
+    for parent_board, children in sorted(children_by_parent.items(), key=lambda item: str(item[0])):
+        rollup_path = parent_board.parent / "ROLLUP.md"
+        try:
+            rm = rollup_path.stat().st_mtime
+        except OSError:
+            rm = -1.0
+        newest_child = max(c["mtime"] for c in children)
+        if rm >= newest_child:
+            continue
+        try:
+            snapshot.atomic_write(rollup_path, render_rollup(parent_board, children))
+            updated.append(str(rollup_path))
+        except OSError as exc:
+            all_warnings.append(f"{parent_board.parent.name}: cannot write ROLLUP.md ({exc})")
+
+    return updated, all_warnings, newest_mtime
+
+
+def build_messages(updated, warnings, dispatch_stale):
+    parts = []
+    if warnings:
+        sample = "; ".join(warnings[:3])
+        extra = f" (+{len(warnings) - 3} more)" if len(warnings) > 3 else ""
+        parts.append(f"Auto-snapshot warning: {sample}{extra}")
+    if dispatch_stale:
+        parts.append("Reminder: a worker was dispatched since BOARD.md was last updated. Update BOARD.md before finishing.")
+    return " | ".join(parts)
+
+
+def handle_hook(harness, payload, now=None):
+    if harness == "antigravity":
+        sid = str(payload.get("conversationId") or "")
+        root = payload.get("rootConversationId")
+        if not sid or (root and root != sid):
+            return None
+        event = "PostToolUse" if isinstance(payload.get("toolCall"), dict) else "Stop"
+        call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        tool = str(call.get("name") or "")
+    else:
+        sid = str(payload.get("session_id") or "")
+        if not sid or payload.get("agent_id"):
+            return None
+        event = str(payload.get("hook_event_name") or "")
+        tool = str(payload.get("tool_name") or "")
+
+    if not is_coord_session(sid):
+        return None
+
+    now_ts = time.time() if now is None else float(now)
+    dispatch_file = session_file(sid, ".last_dispatch")
+
+    if event in ("PostToolUse", "AfterTool") and tool in DISPATCH_TOOLS:
+        write_ts(dispatch_file, now_ts)
+
+    reason = f"auto-snapshot ({event.lower() or 'hook'})"
+    updated, warnings, newest_mtime = scan_boards(reason=reason)
+
+    dispatch_ts = read_ts(dispatch_file)
+    dispatch_stale = event in ("Stop", "AfterAgent") and dispatch_ts > newest_mtime > 0
+
+    msg = build_messages(updated, warnings, dispatch_stale)
+    if not msg:
+        return None
+
+    if harness == "gemini":
+        return {"hookSpecificOutput": {"hookEventName": event or "AfterTool", "additionalContext": msg}}
+    if harness == "antigravity":
+        return {"additionalContext": msg}
+    if event == "Stop":
+        return {"systemMessage": msg}
+    return {"hookSpecificOutput": {"hookEventName": event or "PostToolUse", "additionalContext": msg}}
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if "--scan" in args:
+        updated, warnings, _ = scan_boards(reason="auto-snapshot (scan)")
+        print(f"auto_snapshot: updated {len(updated)} handoff(s), {len(warnings)} warning(s)")
+        for w in warnings:
+            print(f"warning: {w}")
+        return 1 if warnings else 0
+
+    if os.environ.get("OFFICE_AGENT"):
+        return 0
+    harness = args[0] if args else "claude"
+    try:
+        raw = sys.stdin.read()
+        out = handle_hook(harness, json.loads(raw))
+        if out is not None:
+            print(json.dumps(out))
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
