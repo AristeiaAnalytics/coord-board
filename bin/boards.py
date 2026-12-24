@@ -106,7 +106,15 @@ def main(argv=None):
 
     boards = list_boards()
     if args.name:
-        matches = match_by_name(args.name, boards)
+        needle = args.name.strip().lower()
+        exact = [b for b in boards if b["slug"].lower() == needle]
+        matches = exact if exact else [b for b in boards if needle in b["slug"].lower()]
+        if not exact and len(matches) == 1 and matches[0]["slug"].lower() != needle:
+            print(f"No exact match for {args.name!r}. Closest match:")
+            print(f"  1. {format_summary(matches[0])}")
+            print(f"BOARD: {matches[0]['board']}")
+            print(f"HANDOFF: {matches[0]['handoff']}")
+            return 1
     elif args.cwd:
         matches = match_by_cwd(args.cwd, boards)
     else:

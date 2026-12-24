@@ -185,7 +185,7 @@ def validate(sections, jobs, parse_warnings):
             ev = job["evidence"]
             if not (REVISION_REF_RE.search(ev) and REVIEW_REF_RE.search(ev)):
                 warnings.append(
-                    f"{job['id']}: Done evidence lacks revision/artifact ref and review marker (unverified free text)"
+                    f"{job['id']}: completeness lint — Done evidence lacks revision/artifact ref and review marker"
                 )
         if is_empty(job["finish_test"]):
             warnings.append(f"{job['id']}: no finish test")

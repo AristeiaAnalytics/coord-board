@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Hybrid coordinator accidental role-drift guard (NOT a security sandbox).
+"""coord-board accidental role-drift guard (NOT a security sandbox).
 
 Usage: coord_guard.py claude|codex|antigravity|gemini
 
 Use your harness's native permissions/sandbox for real security boundaries.
 Features:
-  1. Expiring unlocks: `coord unlock 30m: <reason>` (default 30m; supports Nm/Nh, clamped 1m..4h)
-     plus immediate re-lock with `coord lock`.
-     Logs timestamp, session, expiry, and reason to STATE_DIR/unlocks.log.
+  1. Expiring overrides: `coord hands-on 30m: <reason>` (alias: `coord unlock 30m: <reason>`,
+     default 30m, clamped 1m..4h) plus immediate `coord delegate-only` (alias: `coord lock`).
+     Logs timestamp, session, expiry, and reason to STATE_DIR/unlocks.log (0600).
   2. Prompt-count reminders (`<sid>.wakes`) while locked: gentle snapshot nudge at 12-14
      and compact/hand-off reminder at 15+. (Measures prompt count, not token usage.)
-  3. Visible DEGRADED diagnostic logged to STATE_DIR/guard_errors.log if a locked session
-     hits an internal exception.
+  3. Visible DEGRADED diagnostic logged to STATE_DIR/guard_errors.log (0600) if a locked
+     session hits an internal exception.
 """
 from datetime import datetime, timezone
 import fnmatch
@@ -43,10 +43,10 @@ EDIT_TOOLS = {
 SHELL_TOOLS = {"Bash", "shell", "exec_command", "run_command", "run_shell_command"}
 PATH_KEYS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath", "FilePath", "target_file")
 
-START = re.compile(r"^(?:\[\$coord(?:-hybrid)?\]\([^)]*\)|[/$]coord(?:-hybrid)?(?![\w./-]))", re.I)
-RELOCK = re.compile(r"^[/$]?coord[ -]lock$", re.I)
+START = re.compile(r"^(?:\[\$coord(?:-hybrid|-board)?\]\([^)]*\)|[/$]coord(?:-hybrid|-board)?(?![\w./-]))", re.I)
+RELOCK = re.compile(r"^[/$]?coord[ -](?:lock|delegate-only)$", re.I)
 UNLOCK = re.compile(
-    r"^[/$]?coord[ -]unlock(?:\s+(\d+)\s*([mh]))?(?:\s*:\s*(.*))?$",
+    r"^[/$]?coord[ -](?:unlock|hands-on)(?:\s+(\d+)\s*([mh]))?(?:\s*:\s*(.*))?$",
     re.I,
 )
 PASTE_TAG = re.compile(r"^\s*<pasted_content[^>]*>\s*")
@@ -62,14 +62,28 @@ def state_path(sid, suffix="", harness=""):
     return os.path.join(STATE_DIR, safe)
 
 
+def ensure_private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def append_private_file(path, text):
+    ensure_private_dir(os.path.dirname(path))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
 def log_error(harness, exc):
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(ERROR_LOG, "a", encoding="utf-8") as f:
-            f.write(
-                f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} [{harness}] "
-                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}\n"
-            )
+        append_private_file(
+            ERROR_LOG,
+            f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} [{harness}] "
+            f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}\n",
+        )
     except OSError:
         pass
 
@@ -83,15 +97,15 @@ def read_state(sid, suffix=""):
 
 
 def write_state(sid, value, suffix=""):
-    os.makedirs(STATE_DIR, exist_ok=True)
+    ensure_private_dir(STATE_DIR)
     tmp = state_path(sid, f".tmp{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(value)
     os.replace(tmp, state_path(sid, suffix))
 
 
 def log_unlock(sid, duration_s, expires_at, reason):
-    os.makedirs(STATE_DIR, exist_ok=True)
     entry = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "session_id": sid,
@@ -99,8 +113,7 @@ def log_unlock(sid, duration_s, expires_at, reason):
         "expires_at": datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat(timespec="seconds"),
         "reason": (reason or "").strip()[:240],
     }
-    with open(UNLOCK_LOG, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
+    append_private_file(UNLOCK_LOG, json.dumps(entry) + "\n")
 
 
 def effective_mode(sid, now=None):
@@ -196,24 +209,31 @@ def under(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
-def is_record(path, cwd):
+def is_record(path, cwd, bound_board=None):
     p = resolve(path, cwd)
     if under(p, STATE_DIR):
         return False
+    name = os.path.basename(p)
+    if name in ("unlocks.log", "guard_errors.log"):
+        return False
+    if bound_board:
+        bound_dir = os.path.dirname(os.path.realpath(bound_board))
+        return under(p, bound_dir)
     parts = p.split(os.sep)
-    name = parts[-1]
     if ".coord" in parts:
         return True
-    if (re.match(r"(COORD[\w.-]*|BOARD|HANDOFF|CHARTER|DECISIONS?|PROJECT|BRIEFING|KICKOFF|[\w-]*BRIEF)\.md$", name)
+    if (re.match(r"(COORD[\w.-]*|BOARD|HANDOFF|ROLLUP|CHARTER|DECISIONS?|PROJECT|BRIEFING|KICKOFF|[\w-]*BRIEF)\.md$", name)
             or re.match(r"plan(-[\w-]+)?\.json$", name)):
         return True
     if "assignments" in parts[:-1] and name.endswith(".md"):
         return True
     if name.endswith(".md") and {"handoffs", "memory", "memories", "boards"} & set(parts[:-1]):
         return True
-    for root in (".local/share/coord", ".claude/plans"):
-        if under(p, os.path.join(HOME, root)):
-            return True
+    boards_root = os.environ.get("COORD_BOARDS_DIR") or os.path.join(HOME, ".local/share/coord/boards")
+    if under(p, boards_root):
+        return True
+    if under(p, os.path.join(HOME, ".claude/plans")):
+        return True
     if fnmatch.fnmatch(p, os.path.join(os.path.realpath(HOME), ".gemini/antigravity*/brain/*.md")):
         return True
     return bool(re.match(r"/private/tmp/claude-\d+/.*/scratchpad/.*\.(md|txt|json)$", p))
@@ -223,12 +243,12 @@ def patch_paths(text):
     return re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$", text, re.M)
 
 
-def edit_allowed(tool, args, cwd):
+def edit_allowed(tool, args, cwd, bound_board=None):
     if tool == "apply_patch":
         paths = patch_paths(str(args.get("command") or args.get("input") or args.get("patch") or ""))
     else:
         paths = [args[k] for k in PATH_KEYS if isinstance(args.get(k), str)][:1]
-    return bool(paths) and all(is_record(p, cwd) for p in paths)
+    return bool(paths) and all(is_record(p, cwd, bound_board=bound_board) for p in paths)
 
 
 # ---------------------------------------------------------------- shell commands
@@ -383,9 +403,9 @@ def denied_command(cmd, cwd, depth=0):
 
 # ---------------------------------------------------------------- one decision for every harness
 
-def refused(tool, args, cwd):
+def refused(tool, args, cwd, bound_board=None):
     if tool in EDIT_TOOLS:
-        return not edit_allowed(tool, args, cwd)
+        return not edit_allowed(tool, args, cwd, bound_board=bound_board)
     if tool in SHELL_TOOLS:
         cmd = args.get("command") or args.get("CommandLine") or ""
         cmd = " ".join(map(shlex.quote, map(str, cmd))) if isinstance(cmd, list) else str(cmd)
@@ -416,13 +436,14 @@ def handle(harness, d, now=None):
         return None
     if event not in ("PreToolUse", "BeforeTool"):
         return None
-    if tool == "Skill" and str(args.get("skill") or "") in ("coord", "coord-hybrid") and not effective_mode(sid, now=now):
+    if tool == "Skill" and str(args.get("skill") or "") in ("coord", "coord-hybrid", "coord-board") and not effective_mode(sid, now=now):
         write_state(sid, "locked")
         write_state(sid, "0", ".wakes")
         return None
     if effective_mode(sid, now=now) != "locked" or (harness == "gemini" and int(read_state(sid, ".agents") or 0) > 0):
         return None
-    if not refused(tool, args, d.get("cwd")):
+    bound_board = read_state(sid, ".board") or None
+    if not refused(tool, args, d.get("cwd"), bound_board=bound_board):
         return None
     if harness == "gemini":
         return {"decision": "deny", "reason": MESSAGE}
@@ -451,7 +472,8 @@ def handle_antigravity(d, now=None):
         return None
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     workspaces = d.get("workspacePaths") or [None]
-    if not refused(str(call.get("name") or ""), args, d.get("cwd") or workspaces[0]):
+    bound_board = read_state(sid, ".board") or None
+    if not refused(str(call.get("name") or ""), args, d.get("cwd") or workspaces[0], bound_board=bound_board):
         return None
     return {"decision": "deny", "reason": MESSAGE}
 

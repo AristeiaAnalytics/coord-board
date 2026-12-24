@@ -80,7 +80,7 @@ Done.
         sections = snapshot.parse_sections(board)
         jobs, parse_warnings = snapshot.parse_jobs(sections["Jobs"])
         warnings = snapshot.validate(sections, jobs, parse_warnings)
-        self.assertTrue(any("J1: Done evidence lacks" in w for w in warnings))
+        self.assertTrue(any("J1: completeness lint" in w for w in warnings))
         self.assertFalse(any("J2:" in w for w in warnings))
 
     def test_git_status_failure_reports_unknown_not_clean(self):
@@ -326,6 +326,60 @@ class GuardTests(unittest.TestCase):
         self.assertIn("DEGRADED", payload["systemMessage"])
         self.assertTrue((Path(self.tmp.name) / "guard_errors.log").exists())
 
+    def test_hands_on_and_delegate_only_aliases_and_audit_denial(self):
+        t0 = 1_700_000_000
+        self.guard.handle(
+            "claude",
+            {"session_id": "a1", "hook_event_name": "UserPromptSubmit", "prompt": "/coord-board start"},
+            now=t0,
+        )
+        self.guard.write_state("a1", "/tmp/boards/mine/BOARD.md", ".board")
+        deny_log = self.guard.handle(
+            "claude",
+            {
+                "session_id": "a1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/tmp/boards/mine/unlocks.log"},
+            },
+            now=t0 + 5,
+        )
+        self.assertIsNotNone(deny_log)
+        deny_other = self.guard.handle(
+            "claude",
+            {
+                "session_id": "a1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/tmp/boards/other/BOARD.md"},
+            },
+            now=t0 + 6,
+        )
+        self.assertIsNotNone(deny_other)
+        allow_own = self.guard.handle(
+            "claude",
+            {
+                "session_id": "a1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/tmp/boards/mine/BOARD.md"},
+            },
+            now=t0 + 7,
+        )
+        self.assertIsNone(allow_own)
+        self.guard.handle(
+            "claude",
+            {"session_id": "a1", "hook_event_name": "UserPromptSubmit", "prompt": "coord hands-on 15m: typo"},
+            now=t0 + 10,
+        )
+        self.assertEqual(self.guard.effective_mode("a1", now=t0 + 20), "unlocked")
+        self.guard.handle(
+            "claude",
+            {"session_id": "a1", "hook_event_name": "UserPromptSubmit", "prompt": "coord delegate-only"},
+            now=t0 + 30,
+        )
+        self.assertEqual(self.guard.effective_mode("a1", now=t0 + 30), "locked")
+
 
 class AutoSnapshotTests(unittest.TestCase):
     def setUp(self):
@@ -482,9 +536,23 @@ class InstallTests(unittest.TestCase):
             dest = install.install_skill("claude", skills_dir=str(skills_dir), apply=True)
             self.assertTrue(dest.exists())
             text = dest.read_text(encoding="utf-8")
-            self.assertIn("Hybrid Coord", text)
+            self.assertIn("coord-board", text)
             self.assertNotIn("<coord-hybrid>", text)
             self.assertIn(str(install.ROOT), text)
+
+
+    def test_uninstall_and_doctor(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "settings.json"
+            entries = install.build_entries("claude")
+            merged, added = install.merge_hooks(target, entries)
+            self.assertEqual(added, 4)
+            install.atomic_write_json(target, merged)
+            self.assertEqual(install.run_doctor("claude", target), 0)
+            cleaned, removed = install.uninstall_hooks(target)
+            self.assertEqual(removed, 4)
+            install.atomic_write_json(target, cleaned)
+            self.assertEqual(install.run_doctor("claude", target), 1)
 
 
 class BoardsTests(unittest.TestCase):

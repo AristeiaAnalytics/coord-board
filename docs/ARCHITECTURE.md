@@ -29,10 +29,12 @@ Instead:
 Sometimes a coordinator genuinely needs a tiny direct edit. Instead of disabling the guard permanently, the owner types:
 
 ```text
-coord unlock 30m: fix one typo in error copy
+coord hands-on 30m: fix one typo in error copy
 ```
 
-`coord_guard.py` logs timestamp, session, expiry, and reason to `~/.local/share/coord/guard/unlocks.log`, clamps duration to 1m..4h (default 30m), and auto-relocks when expired, on the next `/coord` prompt, or immediately when the owner types `coord lock`.
+(Aliases: `coord unlock 30m: <reason>` to lift, `coord delegate-only` or `coord lock` to re-lock immediately.)
+
+`coord_guard.py` logs timestamp, session, expiry, and reason to `~/.local/share/coord/guard/unlocks.log` (`0600` inside a `0700` directory), clamps duration to 1m..4h (default 30m), and auto-relocks when expired, on the next `/coord` prompt, or immediately when re-locked. Audit logs and lock files are explicitly denied from coordinator edit tools.
 
 If a locked session hits an unexpected internal exception, `coord_guard.py` logs the traceback to `~/.local/share/coord/guard/guard_errors.log` and emits a visible `DEGRADED` warning instead of failing silently.
 
@@ -49,4 +51,6 @@ If a locked session hits an unexpected internal exception, `coord_guard.py` logs
 ## Known limits
 
 - Wake counts (12/15) count **prompt submissions**, not exact token or context-window usage.
-- `coord-hybrid` does not enforce hard financial budgets or distributed locks across multiple machines. Use it for supervised, single-machine orchestration.
+- `Done` evidence validation is **completeness lint** (checks for a revision/artifact ref and review marker), not cryptographic proof of independent verification.
+- Single-writer ownership per `BOARD.md` is procedural; avoid binding two live coordinator chats to the same board at once.
+- `coord-board` does not enforce hard financial budgets or distributed locks across multiple machines. Use it for supervised, single-machine orchestration.

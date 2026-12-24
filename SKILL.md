@@ -1,9 +1,9 @@
 ---
-name: coord-hybrid
+name: coord-board
 description: "Lean supervised coordinator for multi-worker builds: one non-git-tracked BOARD.md, default-guarded role separation with expiring unlocks, 10-line worker receipts, independent verification, snapshot-based handoffs, and clear limit labels."
 ---
 
-# Hybrid Coord
+# coord-board
 
 You coordinate. You decide, dispatch, verify evidence, and update the board. You do not implement, edit product files, run heavy test suites, commit, push, or deploy in this thread.
 
@@ -99,9 +99,9 @@ Prompt caching charges you to reread everything in this thread on every turn. Pr
 The coordinator guard blocks product edits, test runners, commits, pushes, and deploys in locked coordinator chats. Normal solo chats in the same repo stay unlocked.
 
 If the owner wants this coordinator to make one tiny direct change, they type:
-`coord unlock 30m: <reason>`
+`coord hands-on 30m: <reason>` (alias: `coord unlock 30m: <reason>`)
 
-The hook logs the unlock to `~/.local/share/coord/guard/unlocks.log` (never editing `BOARD.md`) and automatically re-locks when the timer expires or on the next `/coord` message.
+The hook logs the override to `~/.local/share/coord/guard/unlocks.log` (`0600`) and automatically re-locks when the timer expires, on the next `/coord` message, or immediately on `coord delegate-only` (alias: `coord lock`).
 
 ## 10. Snapshot and handoff
 

@@ -33,12 +33,16 @@ sys.path.insert(0, str(BIN_DIR if BIN_DIR.is_dir() else HERE))
 import snapshot  # noqa: E402
 
 HOME = Path.home()
-DISPATCH_TOOLS = {
-    "delegate_task",
-    "mcp__t3-code__delegate_task",
-    "invoke_subagent",
-    "task_create",
-}
+DEFAULT_DISPATCH_PATTERNS = ("delegate_task", "invoke_subagent", "task_create", "spawn_agent")
+
+
+def is_dispatch_tool(tool_name):
+    if not tool_name:
+        return False
+    extra = os.environ.get("COORD_DISPATCH_TOOLS", "")
+    patterns = list(DEFAULT_DISPATCH_PATTERNS) + [p.strip() for p in extra.split(",") if p.strip()]
+    low = tool_name.lower()
+    return any(p.lower() in low for p in patterns)
 
 
 def state_dir():
@@ -82,8 +86,14 @@ def read_ts(path):
 
 def write_ts(path, ts):
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     tmp = path.with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(f"{ts:.3f}", encoding="utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{ts:.3f}")
     os.replace(tmp, path)
 
 
@@ -276,7 +286,7 @@ def handle_hook(harness, payload, now=None):
     except OSError:
         bound_board = ""
 
-    if event in ("PostToolUse", "AfterTool") and tool in DISPATCH_TOOLS:
+    if event in ("PostToolUse", "AfterTool") and is_dispatch_tool(tool):
         write_ts(dispatch_file, now_ts)
 
     reason = f"auto-snapshot ({event.lower() or 'hook'})"
