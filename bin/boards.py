@@ -56,13 +56,25 @@ def list_boards(root=None):
     return items
 
 
+def git_common_dir(path):
+    """Return resolved git common-dir for any checkout or linked worktree, or None."""
+    out = snapshot.git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if out:
+        return str(Path(out).resolve())
+    return None
+
+
 def match_by_cwd(cwd, boards):
     target = Path(cwd).resolve()
+    target_common = git_common_dir(target)
     matches = []
     for b in boards:
         for repo in b["repos"]:
             rpath = Path(repo)
             if target == rpath or rpath in target.parents:
+                matches.append(b)
+                break
+            if target_common is not None and git_common_dir(rpath) == target_common:
                 matches.append(b)
                 break
     return matches

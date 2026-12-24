@@ -19,6 +19,7 @@ What it does:
 Never blocks a tool call; always exits 0 in hook mode.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -48,20 +49,28 @@ def boards_dir():
     return Path(os.environ.get("COORD_BOARDS_DIR") or HOME / ".local/share/coord/boards")
 
 
-def session_file(sid, suffix=""):
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120] + suffix
+def session_file(sid, suffix="", harness=""):
+    key = f"{harness}:{sid}" if harness else sid
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40] + "_" + digest + suffix
     return state_dir() / safe
 
 
-def is_coord_session(sid):
+def is_coord_session(sid, harness=""):
     if not sid:
         return False
-    p = session_file(sid)
-    try:
-        val = p.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        return False
-    return bool(val)
+    for p in (
+        session_file(sid, harness=""),
+        session_file(sid, harness=harness),
+        state_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120]),
+    ):
+        try:
+            val = p.read_text(encoding="utf-8").strip()
+            if val:
+                return True
+        except (OSError, UnicodeError):
+            continue
+    return False
 
 
 def read_ts(path):
@@ -91,30 +100,51 @@ def parse_parent_umbrella(text):
     return Path(os.path.expanduser(raw))
 
 
+MANIFEST_RE = re.compile(r"^\s*-\s*Manifest:\s*(sha256:[0-9a-f]{64})\s*$", re.M)
+
+
+def rollup_manifest(children):
+    payload = "\n".join(f"{c['slug']}:{c['source_hash']}" for c in sorted(children, key=lambda x: x["slug"]))
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def read_rollup_manifest(rollup_path):
+    try:
+        text = Path(rollup_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = MANIFEST_RE.search(text)
+    return m.group(1) if m else None
+
+
 def render_rollup(parent_board, children):
     now = time.strftime("%Y-%m-%d %H:%M %Z")
+    manifest = rollup_manifest(children)
     lines = [
         "# ROLLUP",
         "",
         f"- Generated: {now}",
         f"- Umbrella board: `{parent_board}`",
+        f"- Manifest: {manifest}",
         "- Auto-generated from child boards' `BOARD.md` / `HANDOFF.md` (read-only view).",
         "",
-        "| Group | Doing | Review | Blocked | Todo | Done | Board modified | Handoff |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Group | Doing | Review | Blocked | Todo | Done | Warnings | Board modified | Handoff |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
-    for c in children:
+    if not children:
+        lines.append("| (no child boards) | 0 | 0 | 0 | 0 | 0 | 0 | — | — |")
+    for c in sorted(children, key=lambda x: x["slug"]):
         counts = c["counts"]
         lines.append(
             f"| {c['slug']} | {counts['Doing']} | {counts['Review']} | {counts['Blocked']} | "
-            f"{counts['Todo']} | {counts['Done']} | {c['board_modified']} | `{c['handoff_path']}` |"
+            f"{counts['Todo']} | {counts['Done']} | {c['warning_count']} | {c['board_modified']} | `{c['handoff_path']}` |"
         )
     lines.append("")
     return "\n".join(lines)
 
 
-def scan_boards(bdir=None, reason="auto-snapshot"):
-    """Regenerate stale HANDOFF.md and umbrella ROLLUP.md files.
+def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None):
+    """Regenerate stale HANDOFF.md and umbrella ROLLUP.md files using content hashes.
 
     Returns (updated_paths, warnings, newest_board_mtime).
     """
@@ -125,15 +155,19 @@ def scan_boards(bdir=None, reason="auto-snapshot"):
     updated = []
     all_warnings = []
     newest_mtime = 0.0
+    bound_resolved = Path(bound_board).resolve() if bound_board else None
     children_by_parent = {}
+    all_board_dirs = []
 
     for board_path in sorted(root.glob("*/BOARD.md")):
+        all_board_dirs.append(board_path.resolve())
         try:
             bm = board_path.stat().st_mtime
         except OSError:
             continue
-        if bm > newest_mtime:
-            newest_mtime = bm
+        if bound_resolved is None or board_path.resolve() == bound_resolved:
+            if bm > newest_mtime:
+                newest_mtime = bm
 
         try:
             text = board_path.read_text(encoding="utf-8")
@@ -141,28 +175,30 @@ def scan_boards(bdir=None, reason="auto-snapshot"):
             all_warnings.append(f"{board_path.parent.name}: cannot read BOARD.md ({exc})")
             continue
 
+        board_hash = snapshot.content_hash(text)
         handoff_path = board_path.parent / "HANDOFF.md"
-        try:
-            hm = handoff_path.stat().st_mtime
-        except OSError:
-            hm = -1.0
+        existing_hash = snapshot.read_handoff_source_hash(handoff_path)
 
         sections = snapshot.parse_sections(text)
         jobs, parse_warnings = snapshot.parse_jobs(sections.get("Jobs", ""))
         warnings = snapshot.validate(sections, jobs, parse_warnings)
 
-        if hm < bm:
+        if existing_hash != board_hash:
             repos = snapshot.parse_repos_from_board(text)
-            content = snapshot.render(board_path, sections, jobs, warnings, repos, reason, 15, board_mtime=bm)
+            content = snapshot.render(
+                board_path, sections, jobs, warnings, repos, reason, 15, board_mtime=bm, source_hash=board_hash
+            )
             try:
-                snapshot.atomic_write(handoff_path, content)
-                updated.append(str(handoff_path))
-                hm = handoff_path.stat().st_mtime
+                latest_text = board_path.read_text(encoding="utf-8")
+                if snapshot.content_hash(latest_text) != board_hash:
+                    all_warnings.append(f"{board_path.parent.name}: BOARD.md changed during snapshot; will refresh next scan")
+                else:
+                    snapshot.atomic_write(handoff_path, content)
+                    updated.append(str(handoff_path))
+                    for w in warnings:
+                        all_warnings.append(f"{board_path.parent.name}: {w}")
             except OSError as exc:
                 all_warnings.append(f"{board_path.parent.name}: cannot write HANDOFF.md ({exc})")
-            else:
-                for w in warnings:
-                    all_warnings.append(f"{board_path.parent.name}: {w}")
 
         parent = parse_parent_umbrella(text)
         if parent is not None and parent.parent.is_dir():
@@ -175,20 +211,22 @@ def scan_boards(bdir=None, reason="auto-snapshot"):
                 {
                     "slug": board_path.parent.name,
                     "counts": counts,
+                    "warning_count": len(warnings),
                     "board_modified": bm_str,
                     "handoff_path": handoff_path,
-                    "mtime": max(bm, hm),
+                    "source_hash": board_hash,
                 }
             )
 
+    # Also refresh any existing ROLLUP.md whose child boards were all removed
+    for board_path in all_board_dirs:
+        if (board_path.parent / "ROLLUP.md").exists() and board_path not in children_by_parent:
+            children_by_parent[board_path] = []
+
     for parent_board, children in sorted(children_by_parent.items(), key=lambda item: str(item[0])):
         rollup_path = parent_board.parent / "ROLLUP.md"
-        try:
-            rm = rollup_path.stat().st_mtime
-        except OSError:
-            rm = -1.0
-        newest_child = max(c["mtime"] for c in children)
-        if rm >= newest_child:
+        manifest = rollup_manifest(children)
+        if read_rollup_manifest(rollup_path) == manifest:
             continue
         try:
             snapshot.atomic_write(rollup_path, render_rollup(parent_board, children))
@@ -226,17 +264,23 @@ def handle_hook(harness, payload, now=None):
         event = str(payload.get("hook_event_name") or "")
         tool = str(payload.get("tool_name") or "")
 
-    if not is_coord_session(sid):
+    if not is_coord_session(sid, harness=harness):
         return None
 
     now_ts = time.time() if now is None else float(now)
-    dispatch_file = session_file(sid, ".last_dispatch")
+    dispatch_file = session_file(sid, ".last_dispatch", harness=harness)
+    bound_file = session_file(sid, ".board", harness=harness)
+    bound_board = ""
+    try:
+        bound_board = bound_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        bound_board = ""
 
     if event in ("PostToolUse", "AfterTool") and tool in DISPATCH_TOOLS:
         write_ts(dispatch_file, now_ts)
 
     reason = f"auto-snapshot ({event.lower() or 'hook'})"
-    updated, warnings, newest_mtime = scan_boards(reason=reason)
+    updated, warnings, newest_mtime = scan_boards(reason=reason, bound_board=bound_board or None)
 
     dispatch_ts = read_ts(dispatch_file)
     dispatch_stale = event in ("Stop", "AfterAgent") and dispatch_ts > newest_mtime > 0
@@ -263,8 +307,6 @@ def main(argv=None):
             print(f"warning: {w}")
         return 1 if warnings else 0
 
-    if os.environ.get("OFFICE_AGENT"):
-        return 0
     harness = args[0] if args else "claude"
     try:
         raw = sys.stdin.read()

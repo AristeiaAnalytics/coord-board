@@ -42,15 +42,19 @@ def build_entries(harness):
 def merge_hooks(target_path, new_hooks):
     data = json.loads(target_path.read_text(encoding="utf-8")) if target_path.exists() else {}
     hooks = data.setdefault("hooks", {})
-    added = 0
+    changed = 0
     for event, entries in new_hooks.items():
         bucket = hooks.setdefault(event, [])
         for entry in entries:
             marker = "coord_guard.py" if "coord_guard.py" in json.dumps(entry) else "auto_snapshot.py"
-            if not any(marker in json.dumps(existing) for existing in bucket):
+            idx = next((i for i, existing in enumerate(bucket) if marker in json.dumps(existing)), None)
+            if idx is None:
                 bucket.append(entry)
-                added += 1
-    return data, added
+                changed += 1
+            elif bucket[idx] != entry:
+                bucket[idx] = entry
+                changed += 1
+    return data, changed
 
 
 def atomic_write_json(path, data):
@@ -62,12 +66,17 @@ def atomic_write_json(path, data):
     os.replace(tmp, path)
 
 
+def render_skill_text():
+    text = SKILL_SRC.read_text(encoding="utf-8")
+    return text.replace("<coord-hybrid>", str(ROOT))
+
+
 def install_skill(harness, skills_dir=None, apply=False):
     default_dir = Path.home() / (".claude/skills/coord-hybrid" if harness == "claude" else ".codex/skills/coord-hybrid")
     dest_dir = Path(skills_dir).expanduser() if skills_dir else default_dir
     dest = dest_dir / "SKILL.md"
     if not apply:
-        print(f"# Dry run skill -> {dest} (from {SKILL_SRC})")
+        print(f"# Dry run skill -> {dest} (from {SKILL_SRC}, with <coord-hybrid> resolved to {ROOT})")
         return dest
     dest_dir.mkdir(parents=True, exist_ok=True)
     if dest.exists():
@@ -75,7 +84,7 @@ def install_skill(harness, skills_dir=None, apply=False):
         backup = dest.with_name(f"{dest.name}.bak-{stamp}")
         shutil.copy2(dest, backup)
         print(f"backup: {backup}")
-    shutil.copy2(SKILL_SRC, dest)
+    dest.write_text(render_skill_text(), encoding="utf-8")
     print(f"installed skill: {dest}")
     return dest
 

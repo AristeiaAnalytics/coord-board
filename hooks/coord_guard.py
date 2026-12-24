@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""Hybrid coordinator guard (side-by-side pilot copy; does NOT replace coord 0.1.0).
+"""Hybrid coordinator accidental role-drift guard (NOT a security sandbox).
 
-Usage: coord_guard_hybrid.py claude|codex|antigravity|gemini
+Usage: coord_guard.py claude|codex|antigravity|gemini
 
-Additions over coord 0.1.0 coord_guard.py:
-  1. Expiring unlocks: `coord unlock 30m: <reason>` (default 30m if omitted; supports Nm/Nh).
-     Logs timestamp, session, expiry, and reason to STATE_DIR/unlocks.log (never edits BOARD.md).
-     Automatically re-locks once expired or on a new `/coord` prompt.
-  2. Wake counter (`<sid>.wakes`) while locked: injects a gentle snapshot reminder at wake 12-14
-     and a compact/hand-off reminder at wake 15+.
+Use your harness's native permissions/sandbox for real security boundaries.
+Features:
+  1. Expiring unlocks: `coord unlock 30m: <reason>` (default 30m; supports Nm/Nh, clamped 1m..4h)
+     plus immediate re-lock with `coord lock`.
+     Logs timestamp, session, expiry, and reason to STATE_DIR/unlocks.log.
+  2. Prompt-count reminders (`<sid>.wakes`) while locked: gentle snapshot nudge at 12-14
+     and compact/hand-off reminder at 15+. (Measures prompt count, not token usage.)
+  3. Visible DEGRADED diagnostic logged to STATE_DIR/guard_errors.log if a locked session
+     hits an internal exception.
 """
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shlex
 import sys
 import time
+import traceback
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("COORD_GUARD_DIR") or os.path.join(HOME, ".local/share/coord/guard")
@@ -38,18 +43,35 @@ EDIT_TOOLS = {
 SHELL_TOOLS = {"Bash", "shell", "exec_command", "run_command", "run_shell_command"}
 PATH_KEYS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath", "FilePath", "target_file")
 
-START = re.compile(r"^(?:\[\$coord\]\([^)]*\)|[/$]coord(?![\w./-]))", re.I)
+START = re.compile(r"^(?:\[\$coord(?:-hybrid)?\]\([^)]*\)|[/$]coord(?:-hybrid)?(?![\w./-]))", re.I)
+RELOCK = re.compile(r"^[/$]?coord[ -]lock$", re.I)
 UNLOCK = re.compile(
     r"^[/$]?coord[ -]unlock(?:\s+(\d+)\s*([mh]))?(?:\s*:\s*(.*))?$",
     re.I,
 )
 PASTE_TAG = re.compile(r"^\s*<pasted_content[^>]*>\s*")
+ERROR_LOG = os.path.join(STATE_DIR, "guard_errors.log")
 
 
 # ---------------------------------------------------------------- state
 
-def state_path(sid, suffix=""):
-    return os.path.join(STATE_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120] + suffix)
+def state_path(sid, suffix="", harness=""):
+    key = f"{harness}:{sid}" if harness else sid
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40] + "_" + digest + suffix
+    return os.path.join(STATE_DIR, safe)
+
+
+def log_error(harness, exc):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(
+                f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} [{harness}] "
+                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}\n"
+            )
+    except OSError:
+        pass
 
 
 def read_state(sid, suffix=""):
@@ -137,6 +159,9 @@ def on_prompt(sid, prompt, now=None):
     """Only the owner's prompt reaches this. Returns (status, note)."""
     if not isinstance(prompt, str):
         return "", ""
+    if RELOCK.match(prompt.strip()) and effective_mode(sid, now=now):
+        write_state(sid, "locked")
+        return "locked", "Coordinator guard re-locked immediately."
     parsed = parse_unlock(prompt)
     if parsed and effective_mode(sid, now=now):
         duration_s, reason = parsed
@@ -416,9 +441,11 @@ def handle_antigravity(d, now=None):
     if not sid or (root and root != sid):
         return None
     last_input = d.get("lastUserInput")
-    if isinstance(last_input, str) and last_input != read_state(sid, ".last"):
-        write_state(sid, last_input[:120], ".last")
-        on_prompt(sid, last_input, now=now)
+    if isinstance(last_input, str):
+        last_hash = hashlib.sha256(last_input.encode("utf-8")).hexdigest()
+        if last_hash != read_state(sid, ".last"):
+            write_state(sid, last_hash, ".last")
+            on_prompt(sid, last_input, now=now)
     call = d.get("toolCall")
     if not isinstance(call, dict) or effective_mode(sid, now=now) != "locked":
         return None
@@ -430,16 +457,21 @@ def handle_antigravity(d, now=None):
 
 
 def main():
-    if os.environ.get("OFFICE_AGENT"):
-        return
     harness = sys.argv[1] if len(sys.argv) > 1 else "claude"
     out = None
     raw = ""
     try:
         raw = sys.stdin.read()
         out = handle(harness, json.loads(raw))
-    except Exception:
-        pass
+    except Exception as exc:
+        log_error(harness, exc)
+        diag = f"Coordinator guard DEGRADED ({type(exc).__name__}): check {ERROR_LOG}"
+        if harness == "gemini":
+            out = {"decision": "allow", "reason": diag}
+        elif harness == "antigravity":
+            out = {"decision": "allow", "reason": diag} if '"toolCall"' in raw else {"additionalContext": diag}
+        else:
+            out = {"systemMessage": diag}
     if out is None and harness == "antigravity":
         out = {"decision": "allow"} if '"toolCall"' in raw else {}
     if out is not None:

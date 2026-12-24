@@ -14,6 +14,7 @@ Exit codes: 0 ok, 1 validation warnings, 2 board unreadable or output unwritable
 """
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -25,6 +26,22 @@ from pathlib import Path
 STATUSES = ("Doing", "Review", "Blocked", "Todo", "Done")
 REQUIRED_SECTIONS = ("Goal", "Finish line", "Jobs", "Log")
 SEPARATOR_CELL_RE = re.compile(r"^:?-{3,}:?$")
+SOURCE_HASH_RE = re.compile(r"^\s*-\s*Source hash:\s*(sha256:[0-9a-f]{64})\s*$", re.M)
+REVISION_REF_RE = re.compile(r"(\b[0-9a-f]{7,40}\b|sha256:[0-9a-f]{8,}|\.log\b|\.md\b|\.json\b)", re.I)
+REVIEW_REF_RE = re.compile(r"\b(verif|review|reviewer|checked|independent|pass(?:ed)?)\b", re.I)
+
+
+def content_hash(text):
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_handoff_source_hash(handoff_path):
+    try:
+        text = Path(handoff_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = SOURCE_HASH_RE.search(text)
+    return m.group(1) if m else None
 
 
 REPO_LINE_RE = re.compile(r"^\s*-\s*\*\*Repo\(s\):\*\*\s*(.+?)\s*$", re.M)
@@ -164,6 +181,12 @@ def validate(sections, jobs, parse_warnings):
             warnings.append(f"{job['id']}: {job['status']} with no next action")
         if job["status"] in ("Review", "Done") and is_empty(job["evidence"]):
             warnings.append(f"{job['id']}: {job['status']} with no evidence")
+        elif job["status"] == "Done":
+            ev = job["evidence"]
+            if not (REVISION_REF_RE.search(ev) and REVIEW_REF_RE.search(ev)):
+                warnings.append(
+                    f"{job['id']}: Done evidence lacks revision/artifact ref and review marker (unverified free text)"
+                )
         if is_empty(job["finish_test"]):
             warnings.append(f"{job['id']}: no finish test")
     return warnings
@@ -214,9 +237,13 @@ def single_checkout_state(repo_path, label=None):
     head = git(repo_path, "rev-parse", "--short", "HEAD")
     if branch is None and head is None:
         return [f"- {label or repo_path}: not accessible or not a git checkout."]
-    status = git(repo_path, "status", "--porcelain") or ""
-    dirty_lines = [l for l in status.splitlines() if l.strip()]
+    status = git(repo_path, "status", "--porcelain")
     prefix = f"**{label or repo_path}**"
+    if status is None:
+        return [
+            f"- {prefix}: branch `{branch or '(detached)'}`, HEAD `{head or '(unknown)'}`, dirty files: unknown (git status failed)"
+        ]
+    dirty_lines = [l for l in status.splitlines() if l.strip()]
     lines = [
         f"- {prefix}: branch `{branch or '(detached)'}`, HEAD `{head or '(unknown)'}`, dirty files: {len(dirty_lines)}"
     ]
@@ -247,10 +274,15 @@ def git_state(repos):
                 lines.append(f"  - `{wt['path']}` (bare)")
                 continue
             wp = Path(wt["path"])
-            wt_status = git(wp, "status", "--porcelain") or ""
-            dirty = [l for l in wt_status.splitlines() if l.strip()]
+            wt_status = git(wp, "status", "--porcelain")
             branch = wt.get("branch", "(detached)")
             head = wt.get("head", "(unknown)")
+            if wt_status is None:
+                lines.append(
+                    f"  - `{wp}`: branch `{branch}`, HEAD `{head}`, dirty: unknown (git status failed)"
+                )
+                continue
+            dirty = [l for l in wt_status.splitlines() if l.strip()]
             lines.append(
                 f"  - `{wp}`: branch `{branch}`, HEAD `{head}`, dirty: {len(dirty)}"
             )
@@ -261,7 +293,7 @@ def git_state(repos):
     return lines
 
 
-def render(board_path, sections, jobs, warnings, repos, reason, max_log, board_mtime=None):
+def render(board_path, sections, jobs, warnings, repos, reason, max_log, board_mtime=None, source_hash=None):
     now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     if board_mtime is not None:
         bm = datetime.fromtimestamp(board_mtime).astimezone().strftime("%Y-%m-%d %H:%M %Z")
@@ -277,6 +309,7 @@ def render(board_path, sections, jobs, warnings, repos, reason, max_log, board_m
         f"- Board modified: {bm}",
         f"- Reason: {reason}",
         f"- Source board: `{board_path}` (board wins on job status; git wins on code state)",
+        *([f"- Source hash: {source_hash}"] if source_hash else []),
         "",
         "## Git & worktree state",
         "",
@@ -383,13 +416,23 @@ def main(argv=None):
         print(f"snapshot check: {len(jobs)} jobs, {len(warnings)} warnings")
         return 1 if warnings else 0
 
-    handoff = render(board_path, sections, jobs, warnings, repos, args.reason, args.max_log)
+    source_hash = content_hash(text)
+    handoff = render(board_path, sections, jobs, warnings, repos, args.reason, args.max_log, source_hash=source_hash)
     if args.stdout:
         print(handoff)
         return 1 if warnings else 0
 
     out_path = Path(args.out) if args.out else board_path.parent / "HANDOFF.md"
     try:
+        latest_text = board_path.read_text(encoding="utf-8")
+        if content_hash(latest_text) != source_hash:
+            text = latest_text
+            source_hash = content_hash(text)
+            sections = parse_sections(text)
+            jobs, parse_warnings = parse_jobs(sections.get("Jobs", ""))
+            warnings = validate(sections, jobs, parse_warnings)
+            repos = args.repo if args.repo else parse_repos_from_board(text)
+            handoff = render(board_path, sections, jobs, warnings, repos, args.reason, args.max_log, source_hash=source_hash)
         atomic_write(out_path, handoff)
     except OSError as exc:
         print(f"snapshot: cannot write {out_path}: {exc}", file=sys.stderr)

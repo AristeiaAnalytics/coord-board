@@ -22,7 +22,9 @@ Instead:
 
 `auto_snapshot.py` updates `ROLLUP.md` automatically whenever any child board changes.
 
-## Expiring guard unlocks
+## Role-drift guard (not a security sandbox)
+
+`hooks/coord_guard.py` is an **accidental role-drift guard**: it stops a cooperative coordinator model from slipping into direct product edits, test runs, or commits. It is **not** a hardened security sandbox. Use your host harness's native permissions and sandbox controls for real security boundaries.
 
 Sometimes a coordinator genuinely needs a tiny direct edit. Instead of disabling the guard permanently, the owner types:
 
@@ -30,11 +32,21 @@ Sometimes a coordinator genuinely needs a tiny direct edit. Instead of disabling
 coord unlock 30m: fix one typo in error copy
 ```
 
-`coord_guard.py` logs timestamp, session, expiry, and reason to `~/.local/share/coord/guard/unlocks.log`, clamps duration to 1m..4h (default 30m), and auto-relocks when expired or on the next `/coord` prompt.
+`coord_guard.py` logs timestamp, session, expiry, and reason to `~/.local/share/coord/guard/unlocks.log`, clamps duration to 1m..4h (default 30m), and auto-relocks when expired, on the next `/coord` prompt, or immediately when the owner types `coord lock`.
+
+If a locked session hits an unexpected internal exception, `coord_guard.py` logs the traceback to `~/.local/share/coord/guard/guard_errors.log` and emits a visible `DEGRADED` warning instead of failing silently.
+
+## Harness compatibility
+
+| Harness | Current status | Notes |
+|---|---|---|
+| Claude Code | Primary supported integration | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` wired by `bin/install.py`. Note: `Stop` `systemMessage` is an advisory warning, not enforcement. |
+| Codex | Experimental | `bin/install.py` writes `~/.codex/hooks.json`. Codex requires matching `trusted_hash` entries under `[hooks.state]` in `~/.codex/config.toml` before hooks execute; verify lock creation in a test chat. |
+| Gemini CLI | Experimental / manual setup | Has native hooks (`BeforeTool`, `AfterTool`, `BeforeAgent`, `AfterAgent`). Handler logic exists in `hooks/`; installer does not yet auto-wire Gemini config. |
+| Antigravity | Experimental / manual setup | Has native hooks (including `fullyIdle` on `Stop`). Handler logic exists in `hooks/`; installer does not yet auto-wire Antigravity config. |
+| Other hosts | Manual compatibility | Markdown workflow plus `hooks/auto_snapshot.py --scan` (or a macOS `launchd` `WatchPaths` / Linux `systemd` path unit watching `~/.local/share/coord/boards/`). |
 
 ## Known limits
 
-- Hook payloads and hook-loading paths differ across harnesses. Claude Code's `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` are proven in live runs.
-- **Codex hook trust:** Codex requires a matching `trusted_hash` entry under `[hooks.state]` in `~/.codex/config.toml` before hooks in `~/.codex/hooks.json` execute. Unapproved entries (or an entry marked `enabled = false`) are skipped silently, so verify guard lock creation on a test chat before relying on Codex hook enforcement.
-- **Non-hook harnesses (Gemini CLI, Antigravity, etc.):** use a filesystem watcher (macOS `launchd` `WatchPaths` or Linux `systemd` path unit) calling `hooks/auto_snapshot.py --scan` on `~/.local/share/coord/boards/`. That keeps `HANDOFF.md` and `ROLLUP.md` fresh automatically at zero tokens regardless of which model edited `BOARD.md`.
+- Wake counts (12/15) count **prompt submissions**, not exact token or context-window usage.
 - `coord-hybrid` does not enforce hard financial budgets or distributed locks across multiple machines. Use it for supervised, single-machine orchestration.

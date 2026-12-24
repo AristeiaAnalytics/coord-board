@@ -61,6 +61,45 @@ All rows appear in handoff.
         self.assertEqual(len(warnings), 1)
         self.assertIn("malformed job row", warnings[0])
 
+    def test_done_free_text_evidence_warns(self):
+        board = """## Goal
+Test.
+
+## Finish line
+Done.
+
+## Jobs
+| ID | Job | Owner thread | Status | Paths / worktree | Finish test | Evidence | Next |
+|---|---|---|---|---|---|---|---|
+| J1 | Build x | w1 | Done | a.py | Passes | looks good | — |
+| J2 | Build y | w1 | Done | b.py | Passes | Verified by reviewer on abc1234 | — |
+
+## Log
+- 2026-12-24 Started.
+"""
+        sections = snapshot.parse_sections(board)
+        jobs, parse_warnings = snapshot.parse_jobs(sections["Jobs"])
+        warnings = snapshot.validate(sections, jobs, parse_warnings)
+        self.assertTrue(any("J1: Done evidence lacks" in w for w in warnings))
+        self.assertFalse(any("J2:" in w for w in warnings))
+
+    def test_git_status_failure_reports_unknown_not_clean(self):
+        orig_git = snapshot.git
+        try:
+            def fake_git(repo, *args):
+                if args[:2] == ("worktree", "list"):
+                    return f"worktree {repo}\nHEAD 1234567890abcdef\nbranch refs/heads/main\n"
+                if args[:2] == ("status", "--porcelain"):
+                    return None
+                return "main"
+            snapshot.git = fake_git
+            lines = snapshot.git_state(["/tmp/fake-repo"])
+            joined = "\n".join(lines)
+            self.assertIn("dirty: unknown", joined)
+            self.assertNotIn("dirty: 0", joined)
+        finally:
+            snapshot.git = orig_git
+
     def test_non_code_board_skips_git_cleanly(self):
         with tempfile.TemporaryDirectory() as td:
             board_path = Path(td) / "BOARD.md"
@@ -244,6 +283,49 @@ class GuardTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
 
+    def test_coord_hybrid_start_and_immediate_relock(self):
+        t0 = 1_700_000_000
+        self.guard.handle(
+            "claude",
+            {"session_id": "h1", "hook_event_name": "UserPromptSubmit", "prompt": "/coord-hybrid start"},
+            now=t0,
+        )
+        self.assertEqual(self.guard.effective_mode("h1", now=t0), "locked")
+        self.guard.handle(
+            "claude",
+            {"session_id": "h1", "hook_event_name": "UserPromptSubmit", "prompt": "coord unlock 30m: typo"},
+            now=t0 + 10,
+        )
+        self.assertEqual(self.guard.effective_mode("h1", now=t0 + 20), "unlocked")
+        res = self.guard.handle(
+            "claude",
+            {"session_id": "h1", "hook_event_name": "UserPromptSubmit", "prompt": "coord lock"},
+            now=t0 + 30,
+        )
+        self.assertEqual(self.guard.effective_mode("h1", now=t0 + 30), "locked")
+        self.assertIn("re-locked", res["hookSpecificOutput"]["additionalContext"])
+
+    def test_antigravity_long_prompt_not_double_counted(self):
+        long_prompt = "/coord " + ("x" * 200)
+        self.guard.handle("antigravity", {"conversationId": "ag2", "lastUserInput": long_prompt})
+        self.guard.handle("antigravity", {"conversationId": "ag2", "lastUserInput": long_prompt})
+        self.assertEqual(self.guard.read_state("ag2", ".wakes"), "0")
+
+    def test_corrupt_payload_emits_degraded_diagnostic(self):
+        env = dict(os.environ)
+        env["COORD_GUARD_DIR"] = self.tmp.name
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "hooks" / "coord_guard.py"), "claude"],
+            input="{not-json",
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        payload = json.loads(proc.stdout.strip())
+        self.assertIn("DEGRADED", payload["systemMessage"])
+        self.assertTrue((Path(self.tmp.name) / "guard_errors.log").exists())
+
 
 class AutoSnapshotTests(unittest.TestCase):
     def setUp(self):
@@ -304,10 +386,26 @@ Handoff stays fresh.
         self.assertTrue(hp.exists())
         self.assertIn("Done with no evidence", res["hookSpecificOutput"]["additionalContext"])
 
-        os.utime(hp, (1_700_000_020, 1_700_000_020))
         updated, warnings, _ = self.auto.scan_boards(reason="check")
         self.assertEqual(updated, [])
         self.assertEqual(warnings, [])
+
+    def test_bound_board_dispatch_reminder_not_silenced_by_other_board(self):
+        (self.guard_dir / "c3").write_text("locked", encoding="utf-8")
+        b1 = self._write_board("mine", mtime=1_700_000_100)
+        self._write_board("other", mtime=1_700_000_300)
+        self.auto.session_file("c3", ".board", harness="claude").write_text(str(b1), encoding="utf-8")
+        self.auto.handle_hook(
+            "claude",
+            {"session_id": "c3", "hook_event_name": "PostToolUse", "tool_name": "mcp__t3-code__delegate_task"},
+            now=1_700_000_200,
+        )
+        res = self.auto.handle_hook(
+            "claude",
+            {"session_id": "c3", "hook_event_name": "Stop"},
+            now=1_700_000_310,
+        )
+        self.assertIn("Update BOARD.md", res["systemMessage"])
 
     def test_stop_nudges_when_dispatch_newer_than_board(self):
         (self.guard_dir / "c2").write_text("locked", encoding="utf-8")
@@ -358,6 +456,13 @@ Done.
         updated2, _, _ = self.auto.scan_boards(reason="test-rollup-2")
         self.assertNotIn(str(rollup.resolve()), updated2)
 
+        # Deleting child board must refresh ROLLUP.md (no ghost rows)
+        (child1 / "BOARD.md").unlink()
+        updated3, _, _ = self.auto.scan_boards(reason="test-rollup-deleted")
+        self.assertIn(str(rollup.resolve()), updated3)
+        self.assertIn("(no child boards)", rollup.read_text(encoding="utf-8"))
+        self.assertNotIn("| grp-a |", rollup.read_text(encoding="utf-8"))
+
 
 class InstallTests(unittest.TestCase):
     def test_merge_hooks_is_idempotent(self):
@@ -376,7 +481,10 @@ class InstallTests(unittest.TestCase):
             skills_dir = Path(td) / "skills" / "coord-hybrid"
             dest = install.install_skill("claude", skills_dir=str(skills_dir), apply=True)
             self.assertTrue(dest.exists())
-            self.assertIn("Hybrid Coord", dest.read_text(encoding="utf-8"))
+            text = dest.read_text(encoding="utf-8")
+            self.assertIn("Hybrid Coord", text)
+            self.assertNotIn("<coord-hybrid>", text)
+            self.assertIn(str(install.ROOT), text)
 
 
 class BoardsTests(unittest.TestCase):
@@ -438,6 +546,27 @@ Done.
 
         partial = boards_mod.match_by_name("docs", items)
         self.assertEqual([m["slug"] for m in partial], ["alpha-docs"])
+
+    def test_match_by_cwd_finds_sibling_git_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "main-repo"
+            wt = Path(td) / "wt-sibling"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "-b", "feat/wt", str(wt)],
+                check=True,
+                capture_output=True,
+            )
+            self._write_board("wt-board", repo, "Doing")
+            items = boards_mod.list_boards(self.boards_dir)
+            matches = boards_mod.match_by_cwd(wt, items)
+            self.assertEqual([m["slug"] for m in matches], ["wt-board"])
 
 
 if __name__ == "__main__":
