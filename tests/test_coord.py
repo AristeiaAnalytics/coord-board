@@ -22,6 +22,7 @@ def load_module(name, path):
 
 snapshot = load_module("snapshot", ROOT / "bin" / "snapshot.py")
 install = load_module("install", ROOT / "bin" / "install.py")
+boards_mod = load_module("boards", ROOT / "bin" / "boards.py")
 
 
 class SnapshotTests(unittest.TestCase):
@@ -351,11 +352,11 @@ Done.
         updated, _, _ = self.auto.scan_boards(reason="test-rollup")
         rollup = parent.parent / "ROLLUP.md"
         self.assertTrue(rollup.exists())
-        self.assertIn(str(rollup), updated)
+        self.assertIn(str(rollup.resolve()), updated)
         self.assertIn("| grp-a | 1 | 0 | 0 | 0 | 1 |", rollup.read_text(encoding="utf-8"))
 
         updated2, _, _ = self.auto.scan_boards(reason="test-rollup-2")
-        self.assertNotIn(str(rollup), updated2)
+        self.assertNotIn(str(rollup.resolve()), updated2)
 
 
 class InstallTests(unittest.TestCase):
@@ -369,6 +370,74 @@ class InstallTests(unittest.TestCase):
             target.write_text(json.dumps(merged), encoding="utf-8")
             _, added_again = install.merge_hooks(target, entries)
             self.assertEqual(added_again, 0)
+
+    def test_install_skill_copies_to_target_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            skills_dir = Path(td) / "skills" / "coord-hybrid"
+            dest = install.install_skill("claude", skills_dir=str(skills_dir), apply=True)
+            self.assertTrue(dest.exists())
+            self.assertIn("Hybrid Coord", dest.read_text(encoding="utf-8"))
+
+
+class BoardsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.boards_dir = Path(self.tmp.name) / "boards"
+        self.repo_a = Path(self.tmp.name) / "repo-a"
+        self.repo_b = Path(self.tmp.name) / "repo-b"
+        self.repo_a.mkdir(parents=True)
+        self.repo_b.mkdir(parents=True)
+        self.boards_dir.mkdir(parents=True)
+
+        self._write_board("alpha", self.repo_a, "Doing")
+        self._write_board("beta", self.repo_b, "Done")
+        self._write_board("alpha-docs", self.repo_a, "Todo")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_board(self, slug, repo, status):
+        d = self.boards_dir / slug
+        d.mkdir(parents=True, exist_ok=True)
+        evidence = "ok" if status == "Done" else "—"
+        (d / "BOARD.md").write_text(
+            f"""# BOARD — {slug}
+- **Repo(s):** {repo}
+
+## Goal
+Test.
+
+## Finish line
+Done.
+
+## Jobs
+| ID | Job | Owner thread | Status | Paths / worktree | Finish test | Evidence | Next |
+|---|---|---|---|---|---|---|---|
+| J1 | Work | w1 | {status} | a.py | Pass | {evidence} | Go |
+
+## Log
+- 2026-12-24 Created.
+""",
+            encoding="utf-8",
+        )
+
+    def test_match_by_cwd_and_name(self):
+        items = boards_mod.list_boards(self.boards_dir)
+        self.assertEqual(len(items), 3)
+
+        sub = self.repo_b / "src"
+        sub.mkdir()
+        matches_b = boards_mod.match_by_cwd(sub, items)
+        self.assertEqual([m["slug"] for m in matches_b], ["beta"])
+
+        matches_a = boards_mod.match_by_cwd(self.repo_a, items)
+        self.assertEqual([m["slug"] for m in matches_a], ["alpha", "alpha-docs"])
+
+        exact = boards_mod.match_by_name("alpha", items)
+        self.assertEqual([m["slug"] for m in exact], ["alpha"])
+
+        partial = boards_mod.match_by_name("docs", items)
+        self.assertEqual([m["slug"] for m in partial], ["alpha-docs"])
 
 
 if __name__ == "__main__":

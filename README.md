@@ -20,8 +20,9 @@ Heavy SQLite ledgers and strict ceremony often slow down supervised work and spa
 ```text
 coord-hybrid/
   bin/
+    boards.py            # Resolve/list boards by cwd or slug (zero paths to remember)
     snapshot.py          # Board -> HANDOFF.md generator (stdlib only)
-    install.py           # Idempotent hook snippet printer / installer (--dry-run default)
+    install.py           # Idempotent hook & SKILL.md installer (--dry-run default)
   hooks/
     coord_guard.py       # /coord lock, expiring unlocks, wake 12/15 nudges
     auto_snapshot.py     # Zero-token auto-snapshot, row checks, dispatch nudge, ROLLUP.md
@@ -31,7 +32,7 @@ coord-hybrid/
     ARCHITECTURE.md      # Multi-group program-of-boards pattern & trade-offs
   tests/
     test_coord.py        # Unit tests (stdlib unittest)
-  SKILL.md               # Lean coordinator skill prompt (~900 words)
+  SKILL.md               # Lean coordinator skill prompt
 ```
 
 ## Quick start
@@ -40,22 +41,25 @@ coord-hybrid/
    ```bash
    python3 -B tests/test_coord.py -v
    ```
-2. Preview the hook config for Claude Code or Codex (dry-run by default):
+2. Preview the hook config (and optional `SKILL.md` install) for Claude Code or Codex (dry-run by default):
    ```bash
-   python3 -B bin/install.py --harness claude
-   python3 -B bin/install.py --harness codex
+   python3 -B bin/install.py --harness claude --install-skill
+   python3 -B bin/install.py --harness codex --install-skill
    ```
-   Pass `--apply` to write the entries into `~/.claude/settings.json` or `~/.codex/hooks.json` (creates a timestamped backup first).
+   Pass `--apply` to write the entries into `~/.claude/settings.json` or `~/.codex/hooks.json` (creates a timestamped backup first). On Codex, approve the added hook entries under `[hooks.state]` (`trusted_hash`) in `~/.codex/config.toml` so Codex actually executes them.
 3. Create a board outside git:
    ```bash
    mkdir -p ~/.local/share/coord/boards/my-project
    cp templates/BOARD.md ~/.local/share/coord/boards/my-project/BOARD.md
    ```
-4. Start a chat with `/coord` on its own first line and point it at your `BOARD.md`.
+4. Start or resume with zero paths to remember:
+   - Run **`/coord`** inside the project folder — it matches the board from `- **Repo(s):**` via `bin/boards.py --cwd .` (or prints a numbered list if 0 or >1 match).
+   - Run **`/coord <name>`** to jump straight to a specific board.
+   - Run **`/handoff`** inside a warm `/coord` chat to refresh `HANDOFF.md`, check for running workers, and print the short `/coord <slug>` line for the next chat.
 
-## Non-hook fallback (any tool / manual edits)
+## Non-hook fallback (all models / manual edits)
 
-Run `auto_snapshot.py --scan` on demand or from a macOS `launchd` `WatchPaths` / Linux `systemd` path unit watching `~/.local/share/coord/boards/`. Zero tokens, zero polling.
+To keep `HANDOFF.md` and `ROLLUP.md` fresh across **every** harness (including models without Claude-style hooks), run `hooks/auto_snapshot.py --scan` on demand or trigger it from a macOS `launchd` `WatchPaths` / Linux `systemd` path unit watching `~/.local/share/coord/boards/`. Zero tokens, zero polling.
 
 ## Cost & requirements
 

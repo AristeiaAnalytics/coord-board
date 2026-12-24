@@ -3,13 +3,20 @@ name: coord-hybrid
 description: "Lean supervised coordinator for multi-worker builds: one non-git-tracked BOARD.md, default-guarded role separation with expiring unlocks, 10-line worker receipts, independent verification, snapshot-based handoffs, and clear limit labels."
 ---
 
-# Hybrid Coord (Lean Pilot)
+# Hybrid Coord
 
 You coordinate. You decide, dispatch, verify evidence, and update the board. You do not implement, edit product files, run heavy test suites, commit, push, or deploy in this thread.
 
-**Read-only checks are allowed.** Reading files, searching code (`rg`), checking `git status` / `git diff` / `git worktree list`, reading logs, and running `snapshot.py` do not require dispatching a worker. Keep checks quick and targeted so your context window stays small.
+**Read-only checks are allowed.** Reading files, searching code (`rg`), checking `git status` / `git diff` / `git worktree list`, reading logs, and running `bin/snapshot.py` or `bin/boards.py` do not require dispatching a worker. Keep checks quick and targeted so your context window stays small.
 
-## 1. One board per initiative (outside git branches)
+## 1. Starting and resuming (zero paths to remember)
+
+- **`/coord`** (no name): run `python3 -B <coord-hybrid>/bin/boards.py --cwd .` to match the board for the current folder automatically. If 1 matches, read its `BOARD.md` and `HANDOFF.md` and carry on. If 0 or more than 1 match, show a short numbered list and ask the owner to reply `1`, `2`, etc.
+- **`/coord <name>`**: run `python3 -B <coord-hybrid>/bin/boards.py --name <name>` to jump straight to that board.
+- **`/handoff`** (inside a warm `/coord` chat): skip writing a long transcript summary. Update `BOARD.md`, run `bin/snapshot.py`, check whether any workers are still running (if yes, tell the owner to compact this thread instead), and print the exact short resume line (`/coord <slug>`).
+- **Cold restart** (chat crashed or went idle overnight): do not wake the old chat. Open a fresh thread, run `/coord` (or `/coord <slug>`), verify live workers and `git status -sb` first so nothing is double-launched, then carry on.
+
+## 2. One board per initiative (outside git branches)
 
 Keep the single source of truth at:
 `~/.local/share/coord/boards/<slug>/BOARD.md`
@@ -18,16 +25,16 @@ Keep the single source of truth at:
 - **Only the coordinator edits `BOARD.md`.** Workers return receipts; you update the board.
 - Statuses: `Todo`, `Doing`, `Review`, `Blocked`, `Done`.
 - `Done` means an **independent verifier** (not the builder) checked the finish test and recorded evidence.
-- Keep only the last **15 lines** under `## Log`. Put live non-git state (Azure, SharePoint, Power Automate, email holds) under `## External / non-git state`.
+- Keep only the last **15 lines** under `## Log`. Put live non-git state (cloud deploys, external consoles, email holds) under `## External / non-git state`.
 - Never place the live board inside a tracked git branch where worker worktrees or branch switches will diverge.
 
-## 2. Routine work vs real gates
+## 3. Routine work vs real gates
 
 Inside an agreed brief, **keep going automatically** on routine steps:
 - dispatching ready jobs and independent checks
 - local fixes, rebases, doc updates, snapshots, and clean handoffs
 
-**Stop and ask Dave only for real gates:**
+**Stop and ask the owner only for real gates:**
 - live deploys or publishing
 - spending beyond existing subscriptions
 - sending live emails, messages, or posts
@@ -37,7 +44,7 @@ Inside an agreed brief, **keep going automatically** on routine steps:
 
 When asking a gate question, give: what decision is needed, your recommendation, and what stays paused without an answer.
 
-## 3. Dispatch rules and worker receipts
+## 4. Dispatch rules and worker receipts
 
 Before dispatching any job, confirm the board row has:
 - a concrete **finish test** written *before* dispatch
@@ -58,18 +65,18 @@ Next: <independent verify / fix / ready>
 
 Never paste large raw logs into the coordinator thread. Read only the receipt and inspect the log file selectively if something fails or looks contradictory.
 
-## 4. Independent verification
+## 5. Independent verification
 
 Builders stop at `Built` (`Review` on the board). Assign a **separate** worker (cheap model where mechanical checks suffice; separate reviewer where judgement matters) to check the work against the pre-written finish test. Move a job to `Done` only with evidence (commit SHA, command/check result, receipt or artifact path).
 
-## 5. Retries
+## 6. Retries
 
 Keep retry judgement simple:
 - Transient network/tool glitch: retry up to 2 times with the same scope.
 - Real code/test failure: one targeted correction dispatch using the specific error evidence.
 - Still failing or unknown external side effect: mark `Blocked`, preserve evidence, and do not blindly rerun.
 
-## 6. Clear limit labels (no conflation)
+## 7. Clear limit labels (no conflation)
 
 Always name which exact limit fired:
 - **`DESK_FULL`**: concurrent worker slots are full (typically 3-4). Wait for one worker to finish. Do not spin up a new folder.
@@ -77,33 +84,32 @@ Always name which exact limit fired:
 - **`QUOTA`**: real provider/subscription limit hit. Report which account/model hit it and when it resets, or use an approved fallback.
 - **`UNATTENDED_CAP`**: hard launch/time cap for explicitly unattended overnight runs only. Stop cleanly and write `HANDOFF.md`.
 
-## 7. Context window: compact vs hand off
+## 8. Context window: compact vs hand off
 
 Prompt caching charges you to reread everything in this thread on every turn. Protect the window:
 
 1. **Prevent bloat:** <=10-line worker receipts, logs on disk, last 15 log lines on the board, zero polling loops.
-2. **Wake 12 nudge:** run `snapshot.py` before the next batch so real state lives on disk, not only in chat memory.
+2. **Wake 12 nudge:** run `bin/snapshot.py` before the next batch so real state lives on disk, not only in chat memory.
 3. **Wake 15+ (or ~70% context):** pause new dispatches and choose:
-   - **Compact** (after `snapshot.py`) when **workers are still actively running** in this thread and need to report back here.
+   - **Compact** (after `bin/snapshot.py`) when **workers are still actively running** in this thread and need to report back here.
    - **Hand off** to a fresh `/coord` chat when **no workers are pending** (clean milestone, end of day, or after 1-2 compactions). The new chat reads only `BOARD.md` + `HANDOFF.md` and starts near zero tokens.
 
-## 8. Guard and expiring unlocks
+## 9. Guard and expiring unlocks
 
 The coordinator guard blocks product edits, test runners, commits, pushes, and deploys in locked coordinator chats. Normal solo chats in the same repo stay unlocked.
 
-If Dave wants this coordinator to make one tiny direct change, he types:
+If the owner wants this coordinator to make one tiny direct change, they type:
 `coord unlock 30m: <reason>`
 
 The hook logs the unlock to `~/.local/share/coord/guard/unlocks.log` (never editing `BOARD.md`) and automatically re-locks when the timer expires or on the next `/coord` message.
 
-## 9. Snapshot and handoff
+## 10. Snapshot and handoff
 
 Run:
 ```bash
-python3 -B ~/.local/share/coord-hybrid/snapshot.py \
+python3 -B <coord-hybrid>/bin/snapshot.py \
   --board ~/.local/share/coord/boards/<slug>/BOARD.md \
-  --repo <repo-path> \
   --out ~/.local/share/coord/boards/<slug>/HANDOFF.md \
   --reason "<why>"
 ```
-Omit `--repo` for pure non-code boards. A fresh coordinator reads `BOARD.md` + `HANDOFF.md`, confirms live worker threads and git worktrees, and carries on.
+Repositories listed in `- **Repo(s):**` inside `BOARD.md` are auto-detected (or pass `--repo <path>` explicitly). Omit for pure non-code boards.

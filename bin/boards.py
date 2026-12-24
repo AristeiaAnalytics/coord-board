@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Resolve or list Hybrid Coord boards under ~/.local/share/coord/boards/.
+
+Stdlib only. Read-only.
+Usage:
+  boards.py --cwd .            # match boards whose Repo(s) header covers cwd
+  boards.py --name <slug>      # match board by exact or substring slug
+  boards.py --list             # list all boards with job counts
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import snapshot  # noqa: E402
+
+
+def boards_dir():
+    return Path(os.environ.get("COORD_BOARDS_DIR") or Path.home() / ".local/share/coord/boards")
+
+
+def load_board_info(board_path):
+    try:
+        text = board_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    sections = snapshot.parse_sections(text)
+    jobs, _ = snapshot.parse_jobs(sections.get("Jobs", ""))
+    counts = {s: 0 for s in snapshot.STATUSES}
+    for job in jobs:
+        if job["status"] in counts:
+            counts[job["status"]] += 1
+    repos = [str(Path(r).resolve()) for r in snapshot.parse_repos_from_board(text)]
+    return {
+        "slug": board_path.parent.name,
+        "board": str(board_path),
+        "handoff": str(board_path.parent / "HANDOFF.md"),
+        "repos": repos,
+        "counts": counts,
+    }
+
+
+def list_boards(root=None):
+    base = Path(root) if root is not None else boards_dir()
+    if not base.is_dir():
+        return []
+    items = []
+    for bp in sorted(base.glob("*/BOARD.md")):
+        info = load_board_info(bp)
+        if info is not None:
+            items.append(info)
+    return items
+
+
+def match_by_cwd(cwd, boards):
+    target = Path(cwd).resolve()
+    matches = []
+    for b in boards:
+        for repo in b["repos"]:
+            rpath = Path(repo)
+            if target == rpath or rpath in target.parents:
+                matches.append(b)
+                break
+    return matches
+
+
+def match_by_name(name, boards):
+    needle = name.strip().lower()
+    exact = [b for b in boards if b["slug"].lower() == needle]
+    if exact:
+        return exact
+    return [b for b in boards if needle in b["slug"].lower()]
+
+
+def format_summary(b):
+    c = b["counts"]
+    return (
+        f"{b['slug']} (Doing {c['Doing']}, Review {c['Review']}, "
+        f"Blocked {c['Blocked']}, Todo {c['Todo']}, Done {c['Done']})"
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cwd", help="Directory to match against board Repo(s) headers")
+    parser.add_argument("--name", help="Board slug or substring to match")
+    parser.add_argument("--list", action="store_true", help="List all boards")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(argv)
+
+    boards = list_boards()
+    if args.name:
+        matches = match_by_name(args.name, boards)
+    elif args.cwd:
+        matches = match_by_cwd(args.cwd, boards)
+    else:
+        matches = boards
+
+    if args.json:
+        print(json.dumps({"matches": matches, "all": boards}, indent=2))
+        return 0
+
+    if not matches:
+        if boards:
+            print("No direct match. Available boards:")
+            for i, b in enumerate(boards, 1):
+                print(f"  {i}. {format_summary(b)}")
+        else:
+            print("No boards found.")
+        return 1
+
+    if len(matches) == 1:
+        b = matches[0]
+        print(format_summary(b))
+        print(f"BOARD: {b['board']}")
+        print(f"HANDOFF: {b['handoff']}")
+        return 0
+
+    for i, b in enumerate(matches, 1):
+        print(f"{i}. {format_summary(b)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

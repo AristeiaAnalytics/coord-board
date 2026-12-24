@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "hooks" / "coord_guard.py"
 AUTO_SNAP = ROOT / "hooks" / "auto_snapshot.py"
+SKILL_SRC = ROOT / "SKILL.md"
 
 
 def build_entries(harness):
@@ -61,12 +62,32 @@ def atomic_write_json(path, data):
     os.replace(tmp, path)
 
 
-def main():
+def install_skill(harness, skills_dir=None, apply=False):
+    default_dir = Path.home() / (".claude/skills/coord-hybrid" if harness == "claude" else ".codex/skills/coord-hybrid")
+    dest_dir = Path(skills_dir).expanduser() if skills_dir else default_dir
+    dest = dest_dir / "SKILL.md"
+    if not apply:
+        print(f"# Dry run skill -> {dest} (from {SKILL_SRC})")
+        return dest
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = dest.with_name(f"{dest.name}.bak-{stamp}")
+        shutil.copy2(dest, backup)
+        print(f"backup: {backup}")
+    shutil.copy2(SKILL_SRC, dest)
+    print(f"installed skill: {dest}")
+    return dest
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--harness", choices=("claude", "codex"), required=True)
     parser.add_argument("--target", help="Override target settings/hooks JSON path")
+    parser.add_argument("--install-skill", action="store_true", help="Also install SKILL.md for this harness")
+    parser.add_argument("--skills-dir", help="Override destination directory for SKILL.md")
     parser.add_argument("--apply", action="store_true", help="Write changes (creates backup)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     default_target = Path.home() / (".claude/settings.json" if args.harness == "claude" else ".codex/hooks.json")
     target = Path(args.target).expanduser() if args.target else default_target
@@ -75,6 +96,13 @@ def main():
     if not args.apply:
         print(f"# Dry run for {args.harness} -> {target}")
         print(json.dumps({"hooks": entries}, indent=2))
+        if args.install_skill:
+            install_skill(args.harness, skills_dir=args.skills_dir, apply=False)
+        if args.harness == "codex":
+            print(
+                "\n# Note: Codex requires trusted_hash approval entries in ~/.codex/config.toml\n"
+                "# under [hooks.state] before newly added hooks in ~/.codex/hooks.json will run."
+            )
         print("\nRe-run with --apply to write these entries (backup created automatically).")
         return 0
 
@@ -87,6 +115,10 @@ def main():
     merged, added = merge_hooks(target, entries)
     atomic_write_json(target, merged)
     print(f"updated: {target} ({added} hook entries added)")
+    if args.install_skill:
+        install_skill(args.harness, skills_dir=args.skills_dir, apply=True)
+    if args.harness == "codex":
+        print("note: approve the new hook entries in ~/.codex/config.toml [hooks.state] (trusted_hash) before relying on Codex guard locking.")
     return 0
 
 

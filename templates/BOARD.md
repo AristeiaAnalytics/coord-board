@@ -15,17 +15,17 @@
 
 ## Finish line
 
-<Observable end state. Example: "Feature merged, tests pass, independent verifier confirms flow, ready for Dave's review.">
+<Observable end state. Example: "Feature merged, tests pass, independent verifier confirms flow, ready for owner review.">
 
 ## Constraints and real gates
 
 - Workers own only the paths / worktrees listed for their job.
-- Real gates needing Dave: live deploy/publish, extra spend, external emails/messages, irreversible deletes, schema/data migrations, new unapproved phase.
+- Real gates needing the owner: live deploy/publish, extra spend, external emails/messages, irreversible deletes, schema/data migrations, new unapproved phase.
 - <Add any person/ownership boundaries, e.g. "Do not touch tools/ceo-command-centre/.">
 
 ## External / non-git state
 
-<!-- Optional: Azure apps, Key Vault, SharePoint, Power Automate flows, email decisions, or "None". -->
+<!-- Optional: cloud deploys, secrets/env vars, external consoles, email holds, or "None". -->
 
 - None.
 

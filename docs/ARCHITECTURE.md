@@ -34,5 +34,7 @@ coord unlock 30m: fix one typo in error copy
 
 ## Known limits
 
-- Hook payloads and hook-loading paths differ across harnesses. Claude Code's `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` are proven in live runs. Under T3 Code's Codex harness, `~/.codex/hooks.json` did not create a guard lock file during live testing (24 Dec 2026), so verify hook activation in your host before relying on guard enforcement outside Claude Code.
+- Hook payloads and hook-loading paths differ across harnesses. Claude Code's `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` are proven in live runs.
+- **Codex hook trust:** Codex requires a matching `trusted_hash` entry under `[hooks.state]` in `~/.codex/config.toml` before hooks in `~/.codex/hooks.json` execute. Unapproved entries (or an entry marked `enabled = false`) are skipped silently, so verify guard lock creation on a test chat before relying on Codex hook enforcement.
+- **Non-hook harnesses (Gemini CLI, Antigravity, etc.):** use a filesystem watcher (macOS `launchd` `WatchPaths` or Linux `systemd` path unit) calling `hooks/auto_snapshot.py --scan` on `~/.local/share/coord/boards/`. That keeps `HANDOFF.md` and `ROLLUP.md` fresh automatically at zero tokens regardless of which model edited `BOARD.md`.
 - `coord-hybrid` does not enforce hard financial budgets or distributed locks across multiple machines. Use it for supervised, single-machine orchestration.
