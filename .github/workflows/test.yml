@@ -8,8 +8,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.9", "3.12"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,3 +23,7 @@ jobs:
           python3 -B bin/install.py --harness claude
           python3 -B bin/install.py --harness codex
           python3 -B bin/install.py --harness claude --install-skill
+          python3 -B bin/install.py --harness antigravity
+          python3 -B bin/install.py --harness gemini
+          python3 -B bin/install.py --install-launchd
+          python3 -B bin/mindmap.py --board templates/BOARD.md --stdout > /dev/null
