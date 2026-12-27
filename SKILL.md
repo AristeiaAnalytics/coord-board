@@ -36,6 +36,10 @@ Keep the single source of truth at:
    - **Top node:** the **Goal** and **Finish Line**
    - **Parallel workstream branches** underneath, side by side. Each shows its own goal, the assigned **Builder + Independent Verifier models**, its step-by-step phases of work, and its **Finish Test** (written before any work starts). Draw links where one branch waits on another.
    - **Bottom node:** the branches converge into **integration / finish** and the **Real Gates** that still need the owner. Note that waves may rotate into fresh threads.
+   Once the jobs are on the board, build this map at zero tokens instead of drawing it by hand. It writes an interactive `MINDMAP.html` beside `BOARD.md`; show that page in chat, and mention any links between branches yourself:
+   ```bash
+   python3 -B <coord-hybrid>/bin/mindmap.py --board <board>
+   ```
 3. **Wait for one approval** (`go`, or tweaks). Dispatch no builders before it.
 
 That approval defines the **Authorised Envelope**. Record it on the board's `Authorised envelope` line, then run every wave inside it automatically without re-asking on routine steps. Stop only for a real gate (section 4) or a `Blocked` job. Resuming approved work does not reopen the Plan Gate; a new phase does.

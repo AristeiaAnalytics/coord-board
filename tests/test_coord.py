@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for coord-hybrid (snapshot, auto_snapshot, coord_guard, install)."""
+"""Unit tests for coord-hybrid (snapshot, mindmap, auto_snapshot, coord_guard, install)."""
 
 import importlib.util
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ def load_module(name, path):
 snapshot = load_module("snapshot", ROOT / "bin" / "snapshot.py")
 install = load_module("install", ROOT / "bin" / "install.py")
 boards_mod = load_module("boards", ROOT / "bin" / "boards.py")
+mindmap = load_module("mindmap", ROOT / "bin" / "mindmap.py")
 
 
 def run_script(script, *args, payload=None, env=None, check=True):
@@ -268,6 +270,103 @@ All worktrees listed.
             self.assertIn("feat/x", text)
             self.assertIn("dirty.txt", text)
             self.assertIn("- Board modified:", text)
+
+
+class MindmapTests(unittest.TestCase):
+    HOSTILE = "</script><img src=x onerror=1>"
+
+    def _board(self, rows="", title="Demo", goal="Ship it."):
+        return (f"# BOARD — {title}\n\n- **Coordinator thread:** lead-1 (Model X)\n- **Mode:** supervised\n\n"
+                f"## Goal\n\n{goal}\n\n## Finish line\n\nAll green.\n\n"
+                "## Constraints and real gates\n\n- Own your paths.\n"
+                "- Real gates needing the owner: `git push a, b`, extra spend (paid, or credits), and live deploys.\n\n"
+                f"## Jobs\n\n{snapshot.JOB_HEADER}\n|{'---|' * 8}\n{rows}\n"
+                "## Blocked / decisions needed\n\n- Pick a region.\n\n## Log\n- Created.\n")
+
+    def _data(self, page):
+        blocks = re.findall(r'<script type="application/json" id="board-data">(.*?)</script>', page, re.S)
+        self.assertEqual(len(blocks), 1)
+        return json.loads(blocks[0])
+
+    def test_template_board_writes_default_output_and_leaves_board_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "BOARD.md"
+            source = (ROOT / "templates" / "BOARD.md").read_bytes()
+            board.write_bytes(source)
+            run_script("bin/mindmap.py", "--board", board)
+            page = (Path(td) / "MINDMAP.html").read_text(encoding="utf-8")
+            self.assertEqual(board.read_bytes(), source)
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["BOARD.md", "MINDMAP.html"])
+            data = self._data(page)
+            self.assertEqual(data["title"], "<initiative name>")
+            self.assertEqual(len(data["jobs"]), 1)
+            self.assertNotIn("<!--", json.dumps(data))
+            bad = run_script("bin/mindmap.py", "--board", board, "--out", board, check=False)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(board.read_bytes(), source)
+            self.assertEqual(run_script("bin/mindmap.py", "--board", Path(td) / "none.md", check=False).returncode, 2)
+
+    def test_multi_job_board_maps_statuses_owners_leaves_and_gates(self):
+        long = "Check " + "every last detail " * 30 + "END"
+        statuses = ("Done", "Doing", "Review", "Blocked", "Todo", "Doing", "Todo")
+        rows = "".join(
+            f"| J{i} | Build part {i} | alpha m-1 (`t-{i}`); verified beta m-2 (`v-{i}`) | {s} | src/{i} | {long} | proof {i} | next {i} |\n"
+            for i, s in enumerate(statuses))
+        data = self._data(mindmap.render(self._board(rows))[0])
+        self.assertEqual([j["status"] for j in data["jobs"]], list(statuses))
+        self.assertEqual([j["colour"] for j in data["jobs"]], [1, 2, 3, 4, 5, 6, 1])
+        self.assertEqual(data["jobs"][0]["kicker"], "J0 · DONE")
+        self.assertEqual(data["jobs"][0]["pills"], ["Build: alpha m-1", "Verify: beta m-2"])
+        for job in data["jobs"]:
+            outcome = "Evidence" if job["status"] in ("Done", "Review") else "Next"
+            self.assertEqual([leaf["title"] for leaf in job["leaves"]], ["Scope", "Finish Test", outcome])
+            finish = job["leaves"][1]
+            self.assertLessEqual(len(finish["sub"]), 78)
+            self.assertTrue(finish["sub"].endswith("…"))
+            self.assertEqual(finish["fields"], [["Finish test", long]])
+        pills = data["root"]["pills"]
+        self.assertIn("Coord: lead-1 (Model X)", pills)
+        self.assertIn("1 Done · 2 Doing · 1 Review · 1 Blocked · 2 Todo", pills)
+        self.assertTrue(any(p.startswith("3 real gates") for p in pills), pills)
+        self.assertIn("1 blocked / to decide", pills)
+
+    def test_stdout_prints_page_with_both_modes_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "BOARD.md"
+            board.write_text(self._board(done_row(1)), encoding="utf-8")
+            page = run_script("bin/mindmap.py", "--board", board, "--stdout").stdout
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["BOARD.md"])
+        self.assertTrue(page.startswith("<!doctype html>"))
+        self.assertIn(">Branch Map</button>", page)
+        self.assertIn(">Goal-on-Top</button>", page)
+        self.assertNotRegex(page, r"\d\s*[sld]?vh\b")
+        self.assertNotRegex(page, r"(?<![-\w])height:\s*100%")
+        self.assertNotRegex(page, r"(?m)^\s*(?:html|body)[^{]*\{[^}]*background")
+        self.assertNotRegex(page, r"https?://(?!www\.w3\.org/2000/svg)")
+
+    def test_board_text_cannot_break_out_of_the_page(self):
+        bad = self.HOSTILE
+        row = f"| {bad} | {bad} | {bad} | {bad} | {bad} | {bad} & @@TITLE@@ | {bad} | {bad} |\n"
+        page = mindmap.render(self._board(row, title=bad + "@@DATA@@", goal=bad))[0]
+        self.assertNotIn("<img", page)
+        self.assertEqual(page.count("</script>"), 2)
+        raw = {"x": bad + "&\u2028\u2029"}
+        self.assertNotRegex(mindmap.safe_json(raw), "[<>&\u2028\u2029]")
+        self.assertEqual(json.loads(mindmap.safe_json(raw)), raw)
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+            self.assertNotIn(sink, page)
+        job = self._data(page)["jobs"][0]
+        self.assertEqual(job["status"], "Other")
+        self.assertIn(["Job", bad], job["fields"])
+        self.assertIn("@@TITLE@@", dict(job["fields"])["Finish test"])
+
+    def test_empty_missing_and_malformed_jobs_do_not_crash(self):
+        for text, warned in ((self._board(), False), ("", True), ("# X\n## Goal\nY\n", True),
+                             (self._board("| J1 | too | few |\n"), True)):
+            page, data = mindmap.render(text)
+            self.assertEqual(data["jobs"], [])
+            self.assertEqual(bool(data["warnings"]), warned)
+            self.assertIn("No jobs on this board yet", page)
 
 
 class GuardTests(unittest.TestCase):
@@ -591,6 +690,7 @@ Handoff stays fresh.
         board.write_text(board.read_text().replace("## Log", done_row(9) + "\n## Log"))
         post = {"conversationId": "ag", "hookEventName": "PostToolUse", "toolCall": {"name": "run_command"}}
         for payload in (stop, post):
+            Path(str(lock) + ".nudged_done").unlink(missing_ok=True)
             result = json.loads(run_script("hooks/auto_snapshot.py", "antigravity", payload=payload).stdout)
             self.assertEqual(result, {})
             self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
@@ -604,6 +704,72 @@ Handoff stays fresh.
             self.assertFalse(pending.exists())
             self.assertEqual(self._guard_event("ag", "PreInvocation"), {})
         self.assertIsNone(self.auto.handle_hook("antigravity", {**stop, "rootConversationId": "parent"}))
+
+    def _tool_call(self, harness, sid):
+        """One ordinary tool call; returns whatever text would reach the model."""
+        if harness == "antigravity":
+            payload = {"conversationId": sid, "hookEventName": "PostToolUse", "toolCall": {"name": "view_file"}}
+            self.assertEqual(self.auto.handle_hook(harness, payload), {})
+            return json.dumps(self._guard_event(sid, "PreInvocation"))
+        event = "AfterTool" if harness == "gemini" else "PostToolUse"
+        return json.dumps(self.auto.handle_hook(
+            harness, {"session_id": sid, "hook_event_name": event, "tool_name": "Read"}))
+
+    def _set_done(self, board, count):
+        self._write_board(board.parent.name)
+        board.write_text(board.read_text().replace("## Log", "".join(map(done_row, range(count))) + "\n## Log"))
+
+    def test_dispatch_tip_fires_once_per_step_not_every_tool_call(self):
+        for harness in ("claude", "codex", "gemini", "antigravity"):
+            sid = "spam-" + harness
+            lock = self.auto.session_file(sid, harness=harness)
+            lock.write_text("locked")
+            fired = []
+            for count in (7, 8, 9, 11, 12, 15, 16):
+                Path(str(lock) + ".dispatches").write_text(str(count))
+                fired += [count for _ in range(5) if "Context check" in self._tool_call(harness, sid)]
+            self.assertEqual(fired, [8, 12, 16], harness)
+            self.assertEqual(Path(str(lock) + ".nudged_dispatch").stat().st_mode & 0o777, 0o600)
+
+    def test_done_tip_fires_once_per_step_and_again_after_archiving(self):
+        for harness in ("claude", "antigravity"):
+            sid = "done-" + harness
+            lock = self.auto.session_file(sid, harness=harness)
+            lock.write_text("locked")
+            board = self._write_board("active-" + harness)
+            Path(str(lock) + ".board").write_text(str(board))
+            fired = []
+            for count in (8, 9, 10, 12, 13, 3, 9):
+                self._set_done(board, count)
+                fired += [count for _ in range(5) if "Done rows on" in self._tool_call(harness, sid)]
+            self.assertEqual(fired, [9, 13, 9], harness)
+
+    def test_dispatch_tip_does_not_swallow_done_reset_after_archiving(self):
+        for harness in ("claude", "antigravity"):
+            sid = "both-drop-" + harness
+            lock = self.auto.session_file(sid, harness=harness)
+            lock.write_text("locked")
+            board = self._write_board("drop-" + harness)
+            Path(str(lock) + ".board").write_text(str(board))
+            self._set_done(board, 17)
+            self.assertIn("17 Done rows on", self._tool_call(harness, sid))
+            # Dispatch milestone and archive land on the same tool call.
+            Path(str(lock) + ".dispatches").write_text("8")
+            self._set_done(board, 3)
+            self.assertIn("Context check", self._tool_call(harness, sid))
+            self._set_done(board, 9)
+            self.assertIn("9 Done rows on", self._tool_call(harness, sid))
+
+    def test_both_tips_and_every_unbound_board_are_delivered_once(self):
+        lock = self.auto.session_file("both", harness="claude")
+        lock.write_text("locked")
+        Path(str(lock) + ".dispatches").write_text("8")
+        Path(str(lock) + ".nudged_done").write_text("not json")
+        for slug in ("one", "two"):
+            self._set_done(self._write_board(slug), 9)
+        seen = "".join(self._tool_call("claude", "both") for _ in range(8))
+        for tip in ("Context check", "Done rows on one", "Done rows on two"):
+            self.assertEqual(seen.count(tip), 1, tip)
 
     def _guard_event(self, sid, event, **kwargs):
         payload = {"conversationId": sid, "hookEventName": event, **kwargs}

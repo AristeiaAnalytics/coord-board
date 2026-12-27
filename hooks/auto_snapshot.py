@@ -14,6 +14,8 @@ What it does:
      (or `HANDOFF.md` is missing), runs `snapshot.py` atomically and collects
      any validation warnings.
   4. Reminds the coordinator about stale boards, long dispatch runs and archived work.
+     Each threshold tip fires once per step (8, 12, 16... dispatches; more than 8, 12,
+     16... Done rows on a board), remembered in `.nudged_dispatch` / `.nudged_done`.
 
 Never blocks a tool call; always exits 0 in hook mode.
 """
@@ -60,7 +62,7 @@ def read_ts(path):
         return 0.0
 
 
-def write_ts(path, ts):
+def write_private(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
@@ -69,8 +71,55 @@ def write_ts(path, ts):
     tmp = path.with_suffix(f".tmp{os.getpid()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(f"{ts:.3f}")
+        f.write(text)
     os.replace(tmp, path)
+
+
+def write_ts(path, ts):
+    write_private(path, f"{ts:.3f}")
+
+
+NUDGE_START = 8
+NUDGE_EVERY = 4
+
+
+def nudge_step(count):
+    """Highest threshold (8, 12, 16...) that count has reached, or 0 below the first."""
+    return count - (count - NUDGE_START) % NUDGE_EVERY if count >= NUDGE_START else 0
+
+
+def due_tip(dispatches, done_counts, dispatch_file, done_file):
+    """Return at most one threshold tip, and only when a count reaches a new step.
+
+    A count that falls (e.g. after archiving) lowers the remembered step, so climbing
+    back over a threshold nudges again.
+    """
+    step, seen = nudge_step(dispatches), int(read_ts(dispatch_file))
+    if step != seen:
+        write_private(dispatch_file, str(step))
+    tip = ""  # A dispatch tip wins the slot, but Done decreases below must still be saved.
+    if step > seen:
+        tip = (f"Context check: {dispatches} dispatches in this coord chat; drain active wave, "
+               "run snapshot.py --archive-done, and rotate to a fresh /coord chat")
+
+    try:
+        saved = json.loads(done_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    saved = saved if isinstance(saved, dict) else {}
+    nudged = dict(saved)
+    for board, done in done_counts.items():
+        step = nudge_step(done - 1)  # Done tips start above 8, not at 8.
+        seen = saved.get(board)
+        seen = seen if isinstance(seen, int) else 0
+        if step < seen:
+            nudged[board] = step
+        elif step > seen and not tip:
+            nudged[board] = step
+            tip = f"Tip: {done} Done rows on {Path(board).parent.name}; run snapshot.py --archive-done to keep BOARD.md lean"
+    if nudged != saved:
+        write_private(done_file, json.dumps(nudged))
+    return tip
 
 
 PARENT_LINE_RE = re.compile(r"^\s*-\s*\*\*Parent umbrella:\*\*\s*(.+?)\s*$", re.M)
@@ -129,7 +178,7 @@ def render_rollup(parent_board, children):
     return "\n".join(lines)
 
 
-def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None, tips=None):
+def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None, done_counts=None):
     """Regenerate stale HANDOFF.md and umbrella ROLLUP.md files using content hashes.
 
     Returns (updated_paths, warnings, newest_board_mtime).
@@ -168,10 +217,8 @@ def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None, tips=None):
         sections = snapshot.parse_sections(text)
         jobs, parse_warnings = snapshot.parse_jobs(sections.get("Jobs", ""))
         warnings = snapshot.validate(sections, jobs, parse_warnings)
-        if tips is not None and (bound_resolved is None or board_path.resolve() == bound_resolved):
-            done = sum(j["status"] == "Done" for j in jobs)
-            if done > 8:
-                tips.append(f"Tip: {done} Done rows on {board_path.parent.name}; run snapshot.py --archive-done to keep BOARD.md lean")
+        if done_counts is not None and (bound_resolved is None or board_path.resolve() == bound_resolved):
+            done_counts[str(board_path.resolve())] = sum(j["status"] == "Done" for j in jobs)
 
         if existing_hash != board_hash:
             repos = snapshot.parse_repos_from_board(text)
@@ -281,17 +328,18 @@ def handle_hook(harness, payload, now=None):
         write_ts(dispatch_file, now_ts)
 
     reason = f"auto-snapshot ({event.lower() or 'hook'})"
-    tips = []
-    updated, warnings, newest_mtime = scan_boards(reason=reason, bound_board=bound_board or None, tips=tips)
+    done_counts = {}
+    updated, warnings, newest_mtime = scan_boards(
+        reason=reason, bound_board=bound_board or None, done_counts=done_counts
+    )
 
     dispatch_ts = read_ts(dispatch_file)
     dispatch_stale = event in ("Stop", "AfterAgent") and dispatch_ts > newest_mtime > 0
 
     msg = build_messages(updated, warnings, dispatch_stale)
     dispatches = int(read_ts(sidecar(".dispatches")))
-    if dispatches >= 8:
-        tips.insert(0, f"Context check: {dispatches} dispatches in this coord chat; drain active wave, run snapshot.py --archive-done, and rotate to a fresh /coord chat")
-    msg = " | ".join(filter(None, [msg, *tips[:1]]))
+    tip = due_tip(dispatches, done_counts, sidecar(".nudged_dispatch"), sidecar(".nudged_done"))
+    msg = " | ".join(filter(None, [msg, tip]))
     if harness == "antigravity":
         if msg:
             coord_guard.pending_message(sid, msg, state_dir())

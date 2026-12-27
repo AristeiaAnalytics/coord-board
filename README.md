@@ -24,6 +24,7 @@ Heavy SQLite ledgers and strict ceremony slow down supervised work and spawn thr
 ## What's new in v0.2
 
 - **Stage 0 Plan Gate.** Before dev on a new board or phase, the coordinator does read-only recon, shows one visual plan in chat (a top-down mind map), and waits for one approval. That approval is the *Authorised Envelope*: waves inside it run without re-asking, except at real gates or `Blocked`.
+- **Zero-token mind map.** `bin/mindmap.py` turns `BOARD.md` into a self-contained interactive `MINDMAP.html`: goal, one branch per job, and scope / finish test / evidence or next leaves. Tap a node for its full text.
 - **Cross-provider routing.** Board jobs go through the host's cross-provider delegation tool on a Cheap / Mid / Strong tier, and the verifier comes from a different provider family than the builder whenever one is available.
 - **Wave rotation.** Around 140k tokens or 8-12 dispatches, the coordinator drains the active wave, archives older `Done` rows with review evidence to `ARCHIVE.md` (`snapshot.py --archive-done`), and continues in a fresh `/coord <slug>` thread.
 - **More harnesses.** `install.py` accepts `--harness antigravity` and `--harness gemini`, plus `--install-launchd` for a macOS `WatchPaths` watcher.
@@ -37,6 +38,7 @@ coord-board/
   bin/
     boards.py            # Resolve/list boards by cwd, worktree, or slug
     snapshot.py          # Board -> HANDOFF.md generator, --check, --archive-done
+    mindmap.py           # Board -> interactive MINDMAP.html generator, --out, --stdout
     install.py           # Idempotent hook & SKILL.md installer, --install-launchd, --uninstall-launchd, --doctor, --uninstall
   hooks/
     coord_guard.py       # /coord drift guard, expiring overrides, --check-session, DEGRADED logging
@@ -81,7 +83,11 @@ coord-board/
    - Run **`/coord`** inside the project folder to match the board from `- **Repo(s):**` via `bin/boards.py --cwd .` (or see a numbered list if 0 or >1 match).
    - Run **`/coord <name>`** to jump straight to a specific board (exact match, or lists candidates if ambiguous).
    - Run **`/handoff`** inside a warm `/coord` chat to refresh `HANDOFF.md`, check for running workers, and print the short `/coord <slug>` line for the next chat.
-6. Between waves, archive older `Done` rows into the sibling `ARCHIVE.md`. `--keep-done N` keeps the last N `Done` rows in board order, not by completion time (default 3). Older `Done` rows without both an artifact/revision reference and review evidence stay on `BOARD.md`:
+6. See the whole board as an interactive mind map (`Branch Map` or `Goal-on-Top`). This writes `MINDMAP.html` beside the board; use `--out <path>` or `--stdout` to send it elsewhere, and re-run it after the board changes:
+   ```bash
+   python3 -B bin/mindmap.py --board ~/.local/share/coord/boards/my-project/BOARD.md
+   ```
+7. Between waves, archive older `Done` rows into the sibling `ARCHIVE.md`. `--keep-done N` keeps the last N `Done` rows in board order, not by completion time (default 3). Older `Done` rows without both an artifact/revision reference and review evidence stay on `BOARD.md`:
    ```bash
    python3 -B bin/snapshot.py --board ~/.local/share/coord/boards/my-project/BOARD.md --archive-done
    ```
@@ -115,7 +121,7 @@ Zero tokens, zero polling.
 ## Cost & requirements
 
 - **Python 3.9+ stdlib only** (no `pip install`).
-- **0 LLM tokens** on normal runs; hooks print a short 1-line message only when a board row is broken, `Done` evidence fails completeness lint, or a worker was dispatched without updating the board, plus a 1-line tip to archive (more than 8 `Done` rows) or to drain and rotate (8 or more dispatches in one coord chat).
+- **0 LLM tokens** on normal runs; hooks print a short 1-line message only when a board row is broken, `Done` evidence fails completeness lint, or a worker was dispatched without updating the board, plus a 1-line tip to archive (more than 8 `Done` rows) or to drain and rotate (8 or more dispatches in one coord chat). Each tip shows once, then again only after another 4 rows or dispatches.
 - Normal (non-`/coord`) chats skip the boards directory entirely (~1 ms exit).
 
 ## License
