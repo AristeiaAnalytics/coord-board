@@ -5,6 +5,8 @@
 - **Repo(s):** <path or "none (non-code)">
 - **Coordinator thread:** <thread link or id>
 - **Mode:** supervised
+- **Authorised envelope:** <not approved yet; after the Stage 0 `go`: approved waves/scope + date>
+- **Model routing:** Cheap = checks, Mid = builds/fixes, Strong = hard bugs/architecture; verifier from a different provider family than the builder
 - **Updated:** <YYYY-MM-DD HH:MM AEST>
 - **Desks:** 0/3
 - **Checkpoint:** 0/10 dispatches; next check after 10 dispatches or 2h
@@ -33,6 +35,7 @@
 
 Status is one of: `Todo`, `Doing`, `Review`, `Blocked`, `Done`.
 `Done` means independently verified with evidence. Only the coordinator edits this board.
+Keep this heading and all 8 columns exactly as they are; `snapshot.py` parses them.
 
 | ID | Job | Owner thread | Status | Paths / worktree | Finish test | Evidence | Next |
 |---|---|---|---|---|---|---|---|

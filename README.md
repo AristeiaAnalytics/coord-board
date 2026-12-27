@@ -1,6 +1,6 @@
 # coord-board
 
-A lean, zero-dependency Python coordinator kit for multi-agent coding sessions (Claude Code primary, Codex experimental, other hosts via manual scan or native hooks).
+A lean, zero-dependency Python coordinator kit for multi-agent coding sessions (Claude Code primary; Codex, Antigravity, and Gemini CLI experimental; other hosts via manual scan).
 
 Keep **one clean Markdown board per thread outside git**, discourage role drift with a **lightweight guard hook**, and keep `HANDOFF.md` fresh **automatically at zero token cost**.
 
@@ -21,16 +21,25 @@ Heavy SQLite ledgers and strict ceremony slow down supervised work and spawn thr
 3. **Auto-snapshot (`bin/snapshot.py` + `hooks/auto_snapshot.py`)** — regenerates `HANDOFF.md` on `PostToolUse` / `Stop` (or via `--scan` / macOS `launchd` `WatchPaths` / Linux `systemd` path unit) using SHA-256 content hashes. Reports `dirty: unknown` if `git status` fails (never false `dirty: 0`), warns on malformed rows or incomplete `Done` evidence, and nudges on `Stop` if a worker was dispatched without updating the bound board.
 4. **Program-of-boards `ROLLUP.md`** (optional) — child boards point to `- **Parent umbrella:** <path>` and `auto_snapshot.py` maintains a manifest-hashed `ROLLUP.md` summary table that clears cleanly when child boards are removed.
 
+## What's new in v0.2
+
+- **Stage 0 Plan Gate.** Before dev on a new board or phase, the coordinator does read-only recon, shows one visual plan in chat (a top-down mind map), and waits for one approval. That approval is the *Authorised Envelope*: waves inside it run without re-asking, except at real gates or `Blocked`.
+- **Cross-provider routing.** Board jobs go through the host's cross-provider delegation tool on a Cheap / Mid / Strong tier, and the verifier comes from a different provider family than the builder whenever one is available.
+- **Wave rotation.** Around 140k tokens or 8-12 dispatches, the coordinator drains the active wave, archives older `Done` rows with review evidence to `ARCHIVE.md` (`snapshot.py --archive-done`), and continues in a fresh `/coord <slug>` thread.
+- **More harnesses.** `install.py` accepts `--harness antigravity` and `--harness gemini`, plus `--install-launchd` for a macOS `WatchPaths` watcher.
+
+Plan, routing, and rotation are coordinator instructions in `SKILL.md`, not mechanically enforced.
+
 ## Layout
 
 ```text
 coord-board/
   bin/
     boards.py            # Resolve/list boards by cwd, worktree, or slug
-    snapshot.py          # Board -> HANDOFF.md generator (stdlib only)
-    install.py           # Idempotent hook & SKILL.md installer, --doctor, --uninstall
+    snapshot.py          # Board -> HANDOFF.md generator, --check, --archive-done
+    install.py           # Idempotent hook & SKILL.md installer, --install-launchd, --uninstall-launchd, --doctor, --uninstall
   hooks/
-    coord_guard.py       # /coord drift guard, expiring overrides, DEGRADED logging
+    coord_guard.py       # /coord drift guard, expiring overrides, --check-session, DEGRADED logging
     auto_snapshot.py     # Zero-token auto-snapshot, lint warnings, dispatch nudge, ROLLUP.md
   templates/
     BOARD.md             # Starter board template
@@ -51,11 +60,17 @@ coord-board/
    ```bash
    python3 -B bin/install.py --harness claude --install-skill
    python3 -B bin/install.py --harness codex --install-skill
+   python3 -B bin/install.py --harness antigravity --install-skill
+   python3 -B bin/install.py --harness gemini --install-skill
    ```
    Pass `--apply` to write entries (creates a timestamped backup first). On Codex, approve the added hook entries under `[hooks.state]` (`trusted_hash`) in `~/.codex/config.toml` so Codex actually executes them.
 3. Verify the installation at any time:
    ```bash
    python3 -B bin/install.py --harness claude --doctor
+   ```
+   To check whether a chat is a coord session (prints the lock path and exits 0 if so, otherwise exits 1):
+   ```bash
+   python3 -B hooks/coord_guard.py --check-session <SESSION>
    ```
 4. Create a board outside git:
    ```bash
@@ -66,24 +81,41 @@ coord-board/
    - Run **`/coord`** inside the project folder to match the board from `- **Repo(s):**` via `bin/boards.py --cwd .` (or see a numbered list if 0 or >1 match).
    - Run **`/coord <name>`** to jump straight to a specific board (exact match, or lists candidates if ambiguous).
    - Run **`/handoff`** inside a warm `/coord` chat to refresh `HANDOFF.md`, check for running workers, and print the short `/coord <slug>` line for the next chat.
+6. Between waves, archive older `Done` rows into the sibling `ARCHIVE.md`. `--keep-done N` keeps the last N `Done` rows in board order, not by completion time (default 3). Older `Done` rows without both an artifact/revision reference and review evidence stay on `BOARD.md`:
+   ```bash
+   python3 -B bin/snapshot.py --board ~/.local/share/coord/boards/my-project/BOARD.md --archive-done
+   ```
 
 ## Uninstall & privacy
 
-Remove hooks cleanly (creates a backup first):
+Remove hooks cleanly (creates a backup first; use the same `--harness` you installed):
 ```bash
 python3 -B bin/install.py --harness claude --uninstall
 python3 -B bin/install.py --harness codex --uninstall
+```
+If you installed the macOS watcher, remove it separately (dry run without `--apply`):
+```bash
+python3 -B bin/install.py --uninstall-launchd --apply
 ```
 State is stored locally under `~/.local/share/coord/` (`0700` dirs, `0600` log/state files) with no network calls or telemetry. Delete that folder to remove all boards and logs.
 
 ## Non-hook fallback (all models / manual edits)
 
-To keep `HANDOFF.md` and `ROLLUP.md` fresh across **every** harness, run `hooks/auto_snapshot.py --scan` on demand or trigger it from a macOS `launchd` `WatchPaths` / Linux `systemd` path unit watching `~/.local/share/coord/boards/`. Zero tokens, zero polling.
+To keep `HANDOFF.md` and `ROLLUP.md` fresh across **every** harness, run `hooks/auto_snapshot.py --scan` on demand or trigger it from a file watcher:
+
+- **macOS:** preview the `launchd` `WatchPaths` watcher, then re-run with `--apply` to install it:
+  ```bash
+  python3 -B bin/install.py --install-launchd
+  ```
+  It watches the boards root and existing board files. After adding a board folder, re-run with `--install-launchd --apply`, or run `--scan`.
+- **Linux:** set up a `systemd` path unit yourself that runs the same `--scan` command.
+
+Zero tokens, zero polling.
 
 ## Cost & requirements
 
 - **Python 3.9+ stdlib only** (no `pip install`).
-- **0 LLM tokens** on normal runs; only prints a short 1-line warning (~15 tokens) when a board row is broken, `Done` evidence fails completeness lint, or a worker was dispatched without updating the board.
+- **0 LLM tokens** on normal runs; hooks print a short 1-line message only when a board row is broken, `Done` evidence fails completeness lint, or a worker was dispatched without updating the board, plus a 1-line tip to archive (more than 8 `Done` rows) or to drain and rotate (8 or more dispatches in one coord chat).
 - Normal (non-`/coord`) chats skip the boards directory entirely (~1 ms exit).
 
 ## License

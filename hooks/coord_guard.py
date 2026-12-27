@@ -23,6 +23,12 @@ import shlex
 import sys
 import time
 import traceback
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Non-POSIX hosts
+    fcntl = None
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("COORD_GUARD_DIR") or os.path.join(HOME, ".local/share/coord/guard")
@@ -30,6 +36,8 @@ UNLOCK_LOG = os.path.join(STATE_DIR, "unlocks.log")
 DEFAULT_UNLOCK_SECONDS = 30 * 60
 WAKE_WARN = 12
 WAKE_STOP = 15
+HARNESSES = ("claude", "codex", "antigravity", "gemini")
+DEFAULT_DISPATCH_PATTERNS = ("delegate_task", "invoke_subagent", "task_create", "spawn_agent", "invoke_agent")
 
 MESSAGE = (
     "Coordinator chat: do not do worker jobs here. Dispatch a worker, then read its receipt. "
@@ -55,11 +63,58 @@ ERROR_LOG = os.path.join(STATE_DIR, "guard_errors.log")
 
 # ---------------------------------------------------------------- state
 
-def state_path(sid, suffix="", harness=""):
+def state_path(sid, suffix="", harness="", state_dir=STATE_DIR):
     key = f"{harness}:{sid}" if harness else sid
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40] + "_" + digest + suffix
-    return os.path.join(STATE_DIR, safe)
+    return os.path.join(state_dir, safe)
+
+
+def find_session_lock(sid, state_dir=STATE_DIR):
+    """Resolve only exact session keys, including legacy raw and sanitised names."""
+    if not sid or "\x00" in sid:
+        return None
+    candidates = [Path(state_path(sid, harness=h, state_dir=state_dir)) for h in ("", *HARNESSES)]
+    if Path(sid).name == sid and sid not in (".", ".."):
+        candidates.append(Path(state_dir) / sid)
+    candidates.append(Path(state_dir) / re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120])
+    for path in dict.fromkeys(candidates):
+        try:
+            if not path.is_file():
+                continue
+            with path.open(encoding="utf-8") as fh:
+                mode = fh.read(128).strip()
+            if mode in ("locked", "unlocked") or mode.startswith("unlocked:"):
+                return path
+        except (OSError, UnicodeError):
+            continue
+    return None
+
+
+def is_dispatch_tool(tool_name):
+    extra = os.environ.get("COORD_DISPATCH_TOOLS", "").split(",")
+    patterns = (*DEFAULT_DISPATCH_PATTERNS, *(p.strip() for p in extra if p.strip()))
+    return tool_name in ("Agent", "Task") or any(p.lower() in tool_name.lower() for p in patterns)
+
+
+def record_turn(sid, call_id=None):
+    """Count dispatches independently of prompts. Serialise concurrent hook processes."""
+    lock = find_session_lock(sid)
+    if not lock:
+        return
+    with lock.open(encoding="utf-8") as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        if fh.read(128).strip() != "locked":
+            return
+        if call_id:
+            key = hashlib.sha256(str(call_id).encode()).hexdigest()[:16]
+            recent = read_state(sid, ".recent").split()
+            if key in recent:
+                return
+            write_state(sid, " ".join([key, *recent[:6]]), ".recent")
+        count = int(read_state(sid, ".dispatches") or 0)
+        write_state(sid, str(count + 1), ".dispatches")
 
 
 def ensure_private_dir(path):
@@ -90,8 +145,9 @@ def log_error(harness, exc):
 
 def read_state(sid, suffix=""):
     try:
-        with open(state_path(sid, suffix), encoding="utf-8") as f:
-            return f.read(128).strip()
+        base = find_session_lock(sid) or state_path(sid)
+        with open(str(base) + suffix, encoding="utf-8") as f:
+            return f.read(4096 if suffix == ".board" else 128).strip()
     except (OSError, UnicodeError):
         return ""
 
@@ -102,7 +158,8 @@ def write_state(sid, value, suffix=""):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(value)
-    os.replace(tmp, state_path(sid, suffix))
+    base = find_session_lock(sid) or state_path(sid)
+    os.replace(tmp, str(base) + suffix)
 
 
 def log_unlock(sid, duration_s, expires_at, reason):
@@ -431,6 +488,8 @@ def handle(harness, d, now=None):
         return None
     if harness == "gemini" and tool == "invoke_agent":
         if effective_mode(sid, now=now):
+            if event == "BeforeTool":
+                record_turn(sid, d.get("tool_use_id") or d.get("tool_call_id"))
             n = int(read_state(sid, ".agents") or 0) + (1 if event == "BeforeTool" else -1)
             write_state(sid, str(max(n, 0)), ".agents")
         return None
@@ -444,6 +503,8 @@ def handle(harness, d, now=None):
         return None
     bound_board = read_state(sid, ".board") or None
     if not refused(tool, args, d.get("cwd"), bound_board=bound_board):
+        if is_dispatch_tool(tool):
+            record_turn(sid, d.get("tool_use_id") or d.get("tool_call_id"))
         return None
     if harness == "gemini":
         return {"decision": "deny", "reason": MESSAGE}
@@ -454,6 +515,36 @@ def handle(harness, d, now=None):
             "permissionDecisionReason": MESSAGE,
         }
     }
+
+
+def antigravity_event(payload):
+    return payload.get("hookEventName") or (
+        "PreToolUse" if isinstance(payload.get("toolCall"), dict) else "PreInvocation"
+    )
+
+
+def antigravity_injection(message):
+    return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
+
+
+def pending_message(sid, message=None, state_dir=STATE_DIR):
+    """Queue snapshot notices, or drain them once before the next model call."""
+    lock = find_session_lock(sid, state_dir)
+    if not lock:
+        return ""
+    path = Path(state_path(sid, ".pending_msg", "antigravity", state_dir))
+    with lock.open() as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        if message is not None:
+            append_private_file(path, message + "\n")
+            return ""
+        try:
+            notices = path.read_text(encoding="utf-8").splitlines()
+            path.unlink()
+        except FileNotFoundError:
+            return ""
+        return "\n".join(dict.fromkeys(notices))
 
 
 def handle_antigravity(d, now=None):
@@ -468,37 +559,55 @@ def handle_antigravity(d, now=None):
             write_state(sid, last_hash, ".last")
             on_prompt(sid, last_input, now=now)
     call = d.get("toolCall")
+    if antigravity_event(d) == "PreInvocation":
+        message = pending_message(sid)
+        return antigravity_injection(message) if message else None
     if not isinstance(call, dict) or effective_mode(sid, now=now) != "locked":
         return None
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     workspaces = d.get("workspacePaths") or [None]
     bound_board = read_state(sid, ".board") or None
-    if not refused(str(call.get("name") or ""), args, d.get("cwd") or workspaces[0], bound_board=bound_board):
+    tool = str(call.get("name") or "")
+    if not refused(tool, args, d.get("cwd") or workspaces[0], bound_board=bound_board):
+        if is_dispatch_tool(tool):
+            record_turn(sid, call.get("id") or d.get("toolCallId"))
         return None
     return {"decision": "deny", "reason": MESSAGE}
 
 
 def main():
     harness = sys.argv[1] if len(sys.argv) > 1 else "claude"
+    if harness == "--check-session":
+        lock = find_session_lock(sys.argv[2]) if len(sys.argv) == 3 else None
+        if lock is None:
+            return 1
+        print(lock)
+        return 0
     out = None
     raw = ""
+    payload = None
     try:
         raw = sys.stdin.read()
-        out = handle(harness, json.loads(raw))
+        payload = json.loads(raw)
+        out = handle(harness, payload)
     except Exception as exc:
         log_error(harness, exc)
         diag = f"Coordinator guard DEGRADED ({type(exc).__name__}): check {ERROR_LOG}"
         if harness == "gemini":
             out = {"decision": "allow", "reason": diag}
         elif harness == "antigravity":
-            out = {"decision": "allow", "reason": diag} if '"toolCall"' in raw else {"additionalContext": diag}
+            if isinstance(payload, dict):
+                pre_tool = antigravity_event(payload) == "PreToolUse"
+            else:
+                pre_tool = '"PreInvocation"' not in raw and ('"toolCall"' in raw or '"PreToolUse"' in raw)
+            out = {"decision": "allow", "reason": diag} if pre_tool else antigravity_injection(diag)
         else:
             out = {"systemMessage": diag}
     if out is None and harness == "antigravity":
-        out = {"decision": "allow"} if '"toolCall"' in raw else {}
+        out = {"decision": "allow"} if antigravity_event(payload) == "PreToolUse" else {}
     if out is not None:
         print(json.dumps(out))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

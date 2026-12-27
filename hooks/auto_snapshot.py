@@ -8,13 +8,12 @@ Usage:
 What it does:
   1. In hook mode, exits immediately (~1 ms) unless the session has a coord guard lock file.
      Normal solo chats never touch the boards directory.
-  2. When a worker dispatch/completion tool runs (`delegate_task` or `task_status`), records
+  2. When a worker dispatch tool runs, records
      `<guard_dir>/<session_id>.last_dispatch`.
-  3. Scans `<boards_dir>/*/BOARD.md`. Only for boards where `BOARD.md` is newer than
-     `HANDOFF.md` (or `HANDOFF.md` is missing), runs `snapshot.py` atomically and collects
+  3. Scans `<boards_dir>/*/BOARD.md`. Only for boards where the source hash changed
+     (or `HANDOFF.md` is missing), runs `snapshot.py` atomically and collects
      any validation warnings.
-  4. On `Stop` (or `PostToolUse` after a dispatch), if `.last_dispatch` is newer than every
-     `BOARD.md` mtime, returns a 1-line reminder to update `BOARD.md`.
+  4. Reminds the coordinator about stale boards, long dispatch runs and archived work.
 
 Never blocks a tool call; always exits 0 in hook mode.
 """
@@ -29,20 +28,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BIN_DIR = HERE.parent / "bin"
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(BIN_DIR if BIN_DIR.is_dir() else HERE))
 import snapshot  # noqa: E402
+import coord_guard  # noqa: E402
+from coord_guard import find_session_lock, is_dispatch_tool  # noqa: E402
 
 HOME = Path.home()
-DEFAULT_DISPATCH_PATTERNS = ("delegate_task", "invoke_subagent", "task_create", "spawn_agent")
-
-
-def is_dispatch_tool(tool_name):
-    if not tool_name:
-        return False
-    extra = os.environ.get("COORD_DISPATCH_TOOLS", "")
-    patterns = list(DEFAULT_DISPATCH_PATTERNS) + [p.strip() for p in extra.split(",") if p.strip()]
-    low = tool_name.lower()
-    return any(p.lower() in low for p in patterns)
 
 
 def state_dir():
@@ -54,27 +46,11 @@ def boards_dir():
 
 
 def session_file(sid, suffix="", harness=""):
-    key = f"{harness}:{sid}" if harness else sid
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40] + "_" + digest + suffix
-    return state_dir() / safe
+    return Path(coord_guard.state_path(sid, suffix, harness, state_dir()))
 
 
 def is_coord_session(sid, harness=""):
-    if not sid:
-        return False
-    for p in (
-        session_file(sid, harness=""),
-        session_file(sid, harness=harness),
-        state_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:120]),
-    ):
-        try:
-            val = p.read_text(encoding="utf-8").strip()
-            if val:
-                return True
-        except (OSError, UnicodeError):
-            continue
-    return False
+    return find_session_lock(sid, state_dir()) is not None
 
 
 def read_ts(path):
@@ -153,7 +129,7 @@ def render_rollup(parent_board, children):
     return "\n".join(lines)
 
 
-def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None):
+def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None, tips=None):
     """Regenerate stale HANDOFF.md and umbrella ROLLUP.md files using content hashes.
 
     Returns (updated_paths, warnings, newest_board_mtime).
@@ -192,6 +168,10 @@ def scan_boards(bdir=None, reason="auto-snapshot", bound_board=None):
         sections = snapshot.parse_sections(text)
         jobs, parse_warnings = snapshot.parse_jobs(sections.get("Jobs", ""))
         warnings = snapshot.validate(sections, jobs, parse_warnings)
+        if tips is not None and (bound_resolved is None or board_path.resolve() == bound_resolved):
+            done = sum(j["status"] == "Done" for j in jobs)
+            if done > 8:
+                tips.append(f"Tip: {done} Done rows on {board_path.parent.name}; run snapshot.py --archive-done to keep BOARD.md lean")
 
         if existing_hash != board_hash:
             repos = snapshot.parse_repos_from_board(text)
@@ -264,9 +244,9 @@ def handle_hook(harness, payload, now=None):
         root = payload.get("rootConversationId")
         if not sid or (root and root != sid):
             return None
-        event = "PostToolUse" if isinstance(payload.get("toolCall"), dict) else "Stop"
         call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        tool = str(call.get("name") or "")
+        event = payload.get("hookEventName") or payload.get("hook_event_name") or ("PostToolUse" if call else "Stop")
+        tool = str(call.get("name") or payload.get("toolName") or "")
     else:
         sid = str(payload.get("session_id") or "")
         if not sid or payload.get("agent_id"):
@@ -274,12 +254,23 @@ def handle_hook(harness, payload, now=None):
         event = str(payload.get("hook_event_name") or "")
         tool = str(payload.get("tool_name") or "")
 
-    if not is_coord_session(sid, harness=harness):
+    lock = find_session_lock(sid, state_dir())
+    if not lock or event not in ("PostToolUse", "Stop", "AfterTool", "AfterAgent"):
         return None
 
+    if harness == "gemini" and event == "AfterTool" and tool == "invoke_agent":
+        # Pair BeforeTool's temporary child-agent exemption with its completion.
+        coord_guard.handle(harness, payload, now=now)
+
+    def sidecar(suffix):
+        for path in (Path(str(lock) + suffix), session_file(sid, suffix, harness), session_file(sid, suffix)):
+            if path.is_file():
+                return path
+        return Path(str(lock) + suffix)
+
     now_ts = time.time() if now is None else float(now)
-    dispatch_file = session_file(sid, ".last_dispatch", harness=harness)
-    bound_file = session_file(sid, ".board", harness=harness)
+    dispatch_file = sidecar(".last_dispatch")
+    bound_file = sidecar(".board")
     bound_board = ""
     try:
         bound_board = bound_file.read_text(encoding="utf-8").strip()
@@ -290,19 +281,28 @@ def handle_hook(harness, payload, now=None):
         write_ts(dispatch_file, now_ts)
 
     reason = f"auto-snapshot ({event.lower() or 'hook'})"
-    updated, warnings, newest_mtime = scan_boards(reason=reason, bound_board=bound_board or None)
+    tips = []
+    updated, warnings, newest_mtime = scan_boards(reason=reason, bound_board=bound_board or None, tips=tips)
 
     dispatch_ts = read_ts(dispatch_file)
     dispatch_stale = event in ("Stop", "AfterAgent") and dispatch_ts > newest_mtime > 0
 
     msg = build_messages(updated, warnings, dispatch_stale)
+    dispatches = int(read_ts(sidecar(".dispatches")))
+    if dispatches >= 8:
+        tips.insert(0, f"Context check: {dispatches} dispatches in this coord chat; drain active wave, run snapshot.py --archive-done, and rotate to a fresh /coord chat")
+    msg = " | ".join(filter(None, [msg, *tips[:1]]))
+    if harness == "antigravity":
+        if msg:
+            coord_guard.pending_message(sid, msg, state_dir())
+        return {}
     if not msg:
         return None
 
+    if harness == "gemini" and event == "AfterAgent":
+        return {"systemMessage": msg}
     if harness == "gemini":
         return {"hookSpecificOutput": {"hookEventName": event or "AfterTool", "additionalContext": msg}}
-    if harness == "antigravity":
-        return {"additionalContext": msg}
     if event == "Stop":
         return {"systemMessage": msg}
     return {"hookSpecificOutput": {"hookEventName": event or "PostToolUse", "additionalContext": msg}}
@@ -318,13 +318,28 @@ def main(argv=None):
         return 1 if warnings else 0
 
     harness = args[0] if args else "claude"
+    payload = None
     try:
-        raw = sys.stdin.read()
-        out = handle_hook(harness, json.loads(raw))
+        payload = json.load(sys.stdin)
+        out = handle_hook(harness, payload)
+        if harness == "antigravity" and out is None:
+            out = {}
         if out is not None:
             print(json.dumps(out))
-    except Exception:
-        pass
+    except Exception as exc:
+        coord_guard.log_error(harness, exc)
+        diagnostic = f"Auto-snapshot DEGRADED ({type(exc).__name__}): check guard_errors.log"
+        if harness == "antigravity":
+            print("{}")
+            if isinstance(payload, dict):
+                sid = str(payload.get("conversationId") or "")
+                if sid and payload.get("rootConversationId") in (None, "", sid):
+                    try:
+                        coord_guard.pending_message(sid, diagnostic, state_dir())
+                    except OSError as error:
+                        coord_guard.log_error(harness, error)
+        else:
+            print(diagnostic, file=sys.stderr)
     return 0
 
 

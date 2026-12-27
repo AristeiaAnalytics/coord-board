@@ -4,10 +4,12 @@
 import importlib.util
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,7 +27,98 @@ install = load_module("install", ROOT / "bin" / "install.py")
 boards_mod = load_module("boards", ROOT / "bin" / "boards.py")
 
 
+def run_script(script, *args, payload=None, env=None, check=True):
+    return subprocess.run(
+        [sys.executable, "-B", str(ROOT / script), *map(str, args)],
+        input=json.dumps(payload), capture_output=True, text=True, env=env, check=check,
+    )
+
+
+def done_row(n):
+    return f"| D{n} | Check a\\|b | worker | Done | a.py | Run `a | b` | verified in {n}.log | — |\n"
+
+
 class SnapshotTests(unittest.TestCase):
+    def test_archive_keeps_last_three_and_appends_without_touching_other_sections(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "BOARD.md"
+            archive = board.with_name("ARCHIVE.md")
+            header = "## Goal\nShip\n## Finish line\nPass\n## Jobs\n\n" + snapshot.JOB_HEADER + "\n|" + "---|" * 8 + "\n"
+            active = "| T | Write | — | Todo | a | Pass | — | Dispatch |\n"
+            tail = "\n## Log\n- Keep this example\n" + done_row(42)
+            text = header + done_row(1) + active + "".join(map(done_row, range(2, 6))) + tail
+            board.write_bytes(text.replace("\n", "\r\n").encode())
+            args = ["--board", board, "--archive-done"]
+            run_script("bin/snapshot.py", *args, "--check")
+            self.assertFalse(archive.exists())
+            run_script("bin/snapshot.py", *args)
+            expected = header + active + "".join(map(done_row, range(3, 6))) + tail
+            self.assertEqual(board.read_bytes(), expected.replace("\n", "\r\n").encode())
+            archived = archive.read_text()
+            self.assertTrue(archived.startswith("# ARCHIVE\n\n## Done jobs\n\n" + snapshot.JOB_HEADER))
+            self.assertTrue(archived.endswith(done_row(1) + done_row(2)))
+            self.assertNotIn("D1 ", board.with_name("HANDOFF.md").read_text())
+            run_script("bin/snapshot.py", *args)
+            self.assertEqual(archive.read_text(), archived)
+            archive.write_text(archived + "\n## Notes\nKeep\n")
+            run_script("bin/snapshot.py", *args, "--keep-done", "1")
+            self.assertEqual(archive.read_text(), archived + done_row(3) + done_row(4) + "\n## Notes\nKeep\n")
+            self.assertEqual(board.read_text(), header + active + done_row(5) + tail)
+
+    def test_archive_preserves_mode_and_jobs_after_blank_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "BOARD.md"
+            header = "## Goal\nShip\n## Finish line\nPass\n## Jobs\n" + snapshot.JOB_HEADER + "\n|" + "---|" * 8 + "\n"
+            gap = "\n  \n"
+            tail = "\n## Log\nKeep\n"
+            board.write_text(header + done_row(1) + gap + done_row(2) + done_row(3) + tail)
+            board.chmod(0o644)
+            run_script("bin/snapshot.py", "--board", board, "--archive-done", "--keep-done", "1")
+            self.assertEqual(board.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(board.read_text(), header + gap + done_row(3) + tail)
+            self.assertTrue(board.with_name("ARCHIVE.md").read_text().endswith(done_row(1) + done_row(2)))
+
+    def test_archive_zero_keep_skips_unverified_and_recovers_after_interrupted_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "BOARD.md"
+            archive = board.with_name("ARCHIVE.md")
+            unverified = done_row(2).replace("verified in 2.log", "pending")
+            original = "## Jobs\n" + snapshot.JOB_HEADER + "\n|" + "---|" * 8 + "\n" + done_row(1) + unverified
+            board.write_text(original)
+            write = snapshot.atomic_write
+
+            def interrupt(path, content, mode=None):
+                if path == board:
+                    raise OSError("interrupted")
+                write(path, content, mode=mode)
+
+            with mock.patch.object(snapshot, "atomic_write", interrupt), self.assertRaises(OSError):
+                snapshot.archive_done(board, 0)
+            self.assertEqual(board.read_text(), original)
+            snapshot.archive_done(board, 0)
+            self.assertEqual(archive.read_text().count(done_row(1)), 1)
+            self.assertEqual(board.read_text(), original.replace(done_row(1), ""))
+
+    def test_schema_drift_action_and_next_wave(self):
+        for heading in ("Rows", "Tasks", "Jobs"):
+            sections = snapshot.parse_sections(f"## {heading}\n| ID | Job |\n|---|---|\n| A | Work |")
+            warnings = snapshot.validate(sections, *snapshot.parse_jobs(sections.get("Jobs", "")))
+            self.assertIn("restore the standard 8-column ## Jobs table", " ".join(warnings))
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "BOARD.md"
+            board.write_text(
+                "## Goal\nShip\n## Finish line\nPass\n## Jobs\n" + snapshot.JOB_HEADER + "\n|" + "---|" * 8 + "\n"
+                "| A | Build | — | Todo | a | Pass | — | Dispatch |\n"
+                "| B | Test | b | Review | b | Pass | test.log | Verify B |\n"
+                "| C | Wait | c | Blocked | c | Pass | — | Unblock |\n" + done_row(1) + "## Log\n"
+            )
+            run_script("bin/snapshot.py", "--board", board)
+            wave = snapshot.parse_sections(board.with_name("HANDOFF.md").read_text())["Next wave"]
+            self.assertIn("Doing: 0 / Review: 1 / Blocked: 1 / Todo: 1 / Done: 1", wave)
+            self.assertIn("Todo A: Dispatch", wave)
+            self.assertIn("Review B: Verify B", wave)
+            self.assertNotIn("Unblock", wave)
+
     def test_parses_pipe_in_backticks_and_dashes_without_dropping_rows(self):
         board = """# BOARD — test
 ## Goal
@@ -187,6 +280,21 @@ class GuardTests(unittest.TestCase):
         os.environ.pop("COORD_GUARD_DIR", None)
         self.tmp.cleanup()
 
+    def test_exact_lock_matching_and_check_session_cli(self):
+        sid = "prefix:" + "s" * 60
+        for harness in ("", "claude", "codex", "antigravity", "gemini"):
+            lock = Path(self.guard.state_path(sid, harness=harness))
+            lock.write_text("unlocked:1234567890")
+            self.assertEqual(self.guard.find_session_lock(sid), lock)
+            self.assertIsNone(self.guard.find_session_lock(sid + "different"))
+            self.assertEqual(run_script("hooks/coord_guard.py", "--check-session", sid).stdout.strip(), str(lock))
+            lock.unlink()
+        legacy = Path(self.tmp.name) / "old-session"
+        legacy.write_text("locked")
+        self.assertEqual(self.guard.find_session_lock("old-session"), legacy)
+        legacy.write_text("garbage")
+        self.assertEqual(run_script("hooks/coord_guard.py", "--check-session", "old-session", check=False).returncode, 1)
+
     def test_solo_chat_never_blocked(self):
         res = self.guard.handle(
             "claude",
@@ -282,6 +390,22 @@ class GuardTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+
+    def test_antigravity_degraded_output_matches_event(self):
+        for event in ("PreInvocation", "PreToolUse"):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "hooks" / "coord_guard.py"), "antigravity"],
+                input='{"hookEventName":"' + event + '",', capture_output=True, text=True, check=True,
+                env=dict(os.environ, COORD_GUARD_DIR=self.tmp.name),
+            )
+            out = json.loads(proc.stdout)
+            if event == "PreInvocation":
+                diag = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertEqual(out, {"injectSteps": [{"systemMessage": {"systemMessage": diag}}]})
+            else:
+                diag = out["reason"]
+                self.assertEqual(out, {"decision": "allow", "reason": diag})
+            self.assertIn("DEGRADED", diag)
 
     def test_coord_hybrid_start_and_immediate_relock(self):
         t0 = 1_700_000_000
@@ -423,11 +547,123 @@ Handoff stays fresh.
             os.utime(bp, (mtime, mtime))
         return bp
 
+    def test_locked_dispatches_count_once_without_prompts(self):
+        guard = load_module("coord_guard", ROOT / "hooks" / "coord_guard.py")
+        for harness in ("claude", "codex", "gemini", "antigravity"):
+            sid = "dispatch-" + harness
+            lock = self.auto.session_file(sid, harness=harness)
+            lock.write_text("locked")
+            pre = {"session_id": sid, "hook_event_name": "BeforeTool" if harness == "gemini" else "PreToolUse",
+                   "tool_name": "mcp__t3__delegate_task"}
+            post = {**pre, "hook_event_name": "AfterTool" if harness == "gemini" else "PostToolUse"}
+            if harness == "antigravity":
+                pre = {"conversationId": sid, "rootConversationId": sid, "toolCall": {"name": "delegate_task"}}
+                post = {**pre, "hookEventName": "PostToolUse"}
+            for n in range(8):
+                payload = {**pre, "tool_use_id": str(n), "toolCallId": str(n)}
+                guard.handle(harness, payload)
+                guard.handle(harness, payload)
+                result = self.auto.handle_hook(harness, post)
+                if harness == "antigravity":
+                    self.assertEqual(result, {})
+                    result = guard.handle(harness, {"conversationId": sid, "hookEventName": "PreInvocation"})
+                if n < 7:
+                    self.assertIsNone(result)
+            self.assertIn("Context check: 8 dispatches", json.dumps(result))
+            self.assertIn("fresh /coord chat", json.dumps(result))
+            self.assertFalse(Path(str(lock) + ".wakes").exists())
+            lock.write_text("unlocked:9999999999")
+            guard.handle(harness, pre)
+            self.assertEqual(Path(str(lock) + ".dispatches").read_text(), "8")
+
+    def test_done_tip_only_over_eight_and_bound_to_current_board(self):
+        lock = self.auto.session_file("ag", harness="antigravity")
+        lock.write_text("locked")
+        board = self._write_board("active")
+        other = self._write_board("other")
+        Path(str(lock) + ".board").write_text(str(board))
+        for bp, count in ((board, 8), (other, 9)):
+            bp.write_text(bp.read_text().replace("## Log", "".join(map(done_row, range(count))) + "\n## Log"))
+        stop = {"conversationId": "ag", "hookEventName": "Stop"}
+        pending = self.auto.session_file("ag", ".pending_msg", harness="antigravity")
+        self.assertEqual(json.loads(run_script("hooks/auto_snapshot.py", "antigravity", payload=stop).stdout), {})
+        self.assertFalse(pending.exists())
+        board.write_text(board.read_text().replace("## Log", done_row(9) + "\n## Log"))
+        post = {"conversationId": "ag", "hookEventName": "PostToolUse", "toolCall": {"name": "run_command"}}
+        for payload in (stop, post):
+            result = json.loads(run_script("hooks/auto_snapshot.py", "antigravity", payload=payload).stdout)
+            self.assertEqual(result, {})
+            self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+            msg = pending.read_text().strip()
+            self.assertIn("Tip: 9 Done rows on active", msg)
+            self.assertIn("--archive-done", msg)
+            self.assertEqual(self._guard_event("ag", "PreToolUse", toolCall={"name": "read_file"}), {"decision": "allow"})
+            self.assertEqual(self._guard_event("ag", "PreInvocation", rootConversationId="parent"), {})
+            self.assertEqual(self._guard_event("ag", "PreInvocation"),
+                             {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]})
+            self.assertFalse(pending.exists())
+            self.assertEqual(self._guard_event("ag", "PreInvocation"), {})
+        self.assertIsNone(self.auto.handle_hook("antigravity", {**stop, "rootConversationId": "parent"}))
+
+    def _guard_event(self, sid, event, **kwargs):
+        payload = {"conversationId": sid, "hookEventName": event, **kwargs}
+        return json.loads(run_script("hooks/coord_guard.py", "antigravity", payload=payload).stdout)
+
+    def test_antigravity_queues_warning_and_stop_reminder_together(self):
+        self.auto.session_file("ag").write_text("locked")
+        self._write_board("demo", status="Done", mtime=1_700_000_100)
+        post = {"conversationId": "ag", "hookEventName": "PostToolUse", "toolCall": {"name": "delegate_task"}}
+        stop = {"conversationId": "ag", "hookEventName": "Stop"}
+        for payload in (post, stop):
+            self.assertEqual(self.auto.handle_hook("antigravity", payload, now=1_700_000_200), {})
+        msg = self._guard_event("ag", "PreInvocation")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Done with no evidence", msg)
+        self.assertIn("Update BOARD.md", msg)
+        self.assertEqual(self._guard_event("ag", "PreInvocation"), {})
+
+    def test_antigravity_snapshot_failure_parks_diagnostic(self):
+        self.auto.session_file("ag").write_text("locked")
+        self._write_board("broken").write_bytes(b"\xff")
+        payload = {"conversationId": "ag", "hookEventName": "Stop"}
+        result = run_script("hooks/auto_snapshot.py", "antigravity", payload=payload)
+        self.assertEqual(json.loads(result.stdout), {})
+        msg = self._guard_event("ag", "PreInvocation")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Auto-snapshot DEGRADED", msg)
+        self.assertEqual(self._guard_event("ag", "PreInvocation"), {})
+
+    def test_gemini_after_agent_uses_system_message(self):
+        self.auto.session_file("g1").write_text("locked")
+        self._write_board("demo", mtime=1_700_000_100)
+        payload = {"session_id": "g1", "hook_event_name": "AfterTool", "tool_name": "delegate_task"}
+        self.auto.handle_hook("gemini", payload, now=1_700_000_200)
+        result = run_script("hooks/auto_snapshot.py", "gemini", payload={**payload, "hook_event_name": "AfterAgent"})
+        out = json.loads(result.stdout)
+        self.assertEqual(set(out), {"systemMessage"})
+        self.assertIn("Update BOARD.md", out["systemMessage"])
+
+    def test_gemini_agent_exemption_ends_on_after_tool(self):
+        sid = "g1"
+        lock = self.auto.session_file(sid)
+        lock.write_text("locked")
+        payload = {"session_id": sid, "tool_name": "invoke_agent", "hook_event_name": "BeforeTool"}
+        run_script("hooks/coord_guard.py", "gemini", payload=payload)
+        self.assertEqual(Path(str(lock) + ".agents").read_text(), "1")
+        run_script("hooks/auto_snapshot.py", "gemini", payload={**payload, "hook_event_name": "AfterTool"})
+        self.assertEqual(Path(str(lock) + ".agents").read_text(), "0")
+
     def test_skips_non_coord_session(self):
         self._write_board("demo")
         res = self.auto.handle_hook("claude", {"session_id": "solo-9", "hook_event_name": "Stop"})
         self.assertIsNone(res)
         self.assertFalse((self.boards_dir / "demo" / "HANDOFF.md").exists())
+
+    def test_unchanged_old_handoff_upgrades_once(self):
+        board = self._write_board("old")
+        handoff = board.with_name("HANDOFF.md")
+        handoff.write_text(f"# HANDOFF\n- Source hash: {snapshot.content_hash(board.read_text())}\n")
+        self.assertEqual(self.auto.scan_boards()[0], [str(handoff)])
+        self.assertIn("## Next wave", handoff.read_text())
+        self.assertEqual(self.auto.scan_boards()[0], [])
 
     def test_regenerates_only_when_board_is_newer_and_warns_on_missing_evidence(self):
         (self.guard_dir / "c1").write_text("locked", encoding="utf-8")
@@ -519,6 +755,118 @@ Done.
 
 
 class InstallTests(unittest.TestCase):
+    def test_antigravity_commands_round_trip_and_preserve_solo_output(self):
+        entries = install.build_entries("antigravity")
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, COORD_GUARD_DIR=td, COORD_BOARDS_DIR=str(Path(td) / "boards"))
+            sid = "session"
+            payload = {"conversationId": sid, "lastUserInput": "/coord"}
+            for group, event in (("coord-guard", "PreInvocation"), ("coord-guard", "PreToolUse"),
+                                 ("coord-snapshot", "PostToolUse"), ("coord-snapshot", "Stop")):
+                command = entries[group][event][0]
+                if event.endswith("ToolUse"):
+                    command = command["hooks"][0]
+                    payload["toolCall"] = {"name": "delegate_task", "id": "1"}
+                else:
+                    payload.pop("toolCall", None)
+                result = subprocess.run(command["command"], shell=True, env=env, input=json.dumps(payload),
+                                        capture_output=True, text=True, check=True)
+                expected = {"decision": "allow"} if event == "PreToolUse" else {}
+                self.assertEqual(json.loads(result.stdout), expected)
+            self.assertEqual(next(Path(td).glob("*.dispatches")).read_text(), "1")
+
+    def test_install_keeps_other_snapshot_scripts(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "settings.json"
+            other = {"hooks": [{"command": "python3 /backup/auto_snapshot.py"}]}
+            target.write_text(json.dumps({"hooks": {"AfterAgent": [other]}}))
+            merged, _ = install.merge_hooks(target, install.build_entries("gemini"))
+            self.assertEqual(merged["hooks"]["AfterAgent"][0], other)
+            install.atomic_write_json(target, merged)
+            cleaned, removed = install.uninstall_hooks(target)
+            self.assertEqual(removed, 4)
+            self.assertEqual(cleaned["hooks"]["AfterAgent"], [other])
+
+    def test_upgrade_and_remove_new_harness_hooks_in_isolated_home(self):
+        old = {"type": "command", "command": "python3 ~/tools/coord-0.1.0/coord/hooks/coord_guard.py"}
+        other = {"type": "command", "command": "other-hook"}
+        for harness, relative, initial, retained in (
+            ("antigravity", ".gemini/config/hooks.json", {
+                "coord-guard": {"PreInvocation": [old], "PreToolUse": [{"matcher": "*", "hooks": [old]}]},
+                "example-check": {"PreToolUse": [{"matcher": "run_command", "hooks": [other]}]},
+                "example-stop": {"Stop": [other]},
+            }, {
+                "example-check": {"PreToolUse": [{"matcher": "run_command", "hooks": [other]}]},
+                "example-stop": {"Stop": [other]},
+            }),
+            ("gemini", ".gemini/settings.json", {
+                "ui": {"theme": "dark"},
+                "hooks": {"BeforeAgent": [{"hooks": [old]}],
+                          "AfterTool": [{"matcher": "invoke_agent", "hooks": [other, old]}]},
+            }, {
+                "ui": {"theme": "dark"}, "hooks": {"AfterTool": [{"matcher": "invoke_agent", "hooks": [other]}]},
+            }),
+        ):
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
+                target = Path(td) / relative
+                target.parent.mkdir(parents=True)
+                target.write_text(json.dumps(initial))
+
+                def run(*args, check=True):
+                    return run_script("bin/install.py", "--harness", harness, *args, env=dict(os.environ, HOME=td), check=check)
+
+                self.assertIn(str(target), run().stdout)
+                self.assertEqual(json.loads(target.read_text()), initial)
+                self.assertIn("retired coord-0.1.0", run("--doctor", check=False).stdout)
+                run("--apply")
+                data = json.loads(target.read_text())
+                self.assertNotIn("coord-0.1.0", target.read_text())
+                if harness == "antigravity":
+                    self.assertIn(str(install.GUARD), data["coord-guard"]["PreInvocation"][0]["command"])
+                    self.assertEqual(data["coord-guard"]["PreToolUse"][0]["matcher"], "*")
+                    self.assertIn(str(install.AUTO_SNAP), data["coord-snapshot"]["PostToolUse"][0]["hooks"][0]["command"])
+                    self.assertIn(str(install.AUTO_SNAP), data["coord-snapshot"]["Stop"][0]["command"])
+                else:
+                    for event in ("BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent"):
+                        entry = data["hooks"][event][-1]["hooks"][0]
+                        script = install.GUARD if event.startswith("Before") else install.AUTO_SNAP
+                        self.assertIn(f"{script} gemini", entry["command"])
+                        self.assertEqual(entry["timeout"], 10000)
+                run("--apply")
+                self.assertEqual(json.loads(target.read_text()), data)
+                self.assertIn("guard hook:  present", run("--doctor").stdout)
+                run("--uninstall")
+                self.assertEqual(json.loads(target.read_text()), retained)
+                self.assertEqual(run("--doctor", check=False).returncode, 1)
+
+    def test_launchd_dry_run_apply_doctor_and_remove(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, HOME=td)
+            path = Path(td) / "test.plist"
+            board = Path(td) / ".local/share/coord/boards/demo/BOARD.md"
+            board.parent.mkdir(parents=True)
+            board.touch()
+
+            def run(*args):
+                return run_script("bin/install.py", "--no-load", "--plist-path", path, *args, env=env)
+
+            self.assertIn("WatchPaths", run("--install-launchd").stdout)
+            self.assertFalse(path.exists())
+            run("--install-launchd", "--apply")
+            config = plistlib.loads(path.read_bytes())
+            self.assertEqual(config["Label"], "com.coord-board.watch")
+            self.assertEqual(config["ProgramArguments"], [sys.executable, "-B", str(install.AUTO_SNAP), "--scan"])
+            self.assertIn(str(board.parent.parent), config["WatchPaths"])
+            self.assertIn(str(board), config["WatchPaths"])
+            for name in install.TARGETS:
+                run("--harness", name, "--apply")
+            self.assertIn("launchd:     present", run("--doctor").stdout)
+            run("--uninstall-launchd")
+            self.assertTrue(path.exists())
+            run("--uninstall-launchd", "--apply")
+            self.assertFalse(path.exists())
+            self.assertIn("launchd:     missing", run("--doctor").stdout)
+
     def test_merge_hooks_is_idempotent(self):
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "settings.json"
