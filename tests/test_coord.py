@@ -368,6 +368,126 @@ class MindmapTests(unittest.TestCase):
             self.assertEqual(bool(data["warnings"]), warned)
             self.assertIn("No jobs on this board yet", page)
 
+    def _write_board(self, root, slug, text):
+        board = Path(root) / slug / "BOARD.md"
+        board.parent.mkdir()
+        board.write_text(text, encoding="utf-8")
+        return board
+
+    def test_rolls_up_lead_board_slugs_and_group_paths(self):
+        statuses = ("Todo", "Doing", "Doing", "Review", "Blocked", "Done")
+        rows = "".join(
+            f"| J{i} | Job {i} | Worker | {status} | src | Pass | verified in receipt.log | Check |\n"
+            for i, status in enumerate(statuses)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            board = self._write_board(td, "master", self._board(done_row(1)) + """
+## Lead boards
+
+| Workstream | Board slug |
+|---|---|
+| Service | `service` |
+
+## Groups
+
+| Board path / slug | Group |
+|---|---|
+| [UI](../interface/BOARD.md) | UI |
+""")
+            service = self._board(rows, title="Service work").replace(
+                "- **Mode:** supervised", "- **Updated:** 2026-12-27 09:00 UTC")
+            child = self._write_board(td, "service", service)
+            self._write_board(td, "interface", self._board(done_row(2), title="Interface work"))
+            result = run_script("bin/mindmap.py", "--board", board, "--stdout")
+            self.assertEqual(child.read_text(encoding="utf-8"), service)
+            self.assertFalse(child.with_name("MINDMAP.html").exists())
+            self.assertEqual(result.stderr, "")
+
+        job, service, ui = self._data(result.stdout)["jobs"]
+        self.assertEqual(job["id"], "job-0")
+        self.assertEqual(service["title"], "Service work")
+        self.assertEqual(service["status"], "Blocked")
+        self.assertEqual(service["colour"], 5)
+        self.assertEqual(service["pills"], ["2 Doing", "1 Review", "1 Blocked", "1 Todo", "1 Done"])
+        self.assertEqual(service["sub"], "Last updated: 2026-12-27 09:00 UTC")
+        self.assertEqual(ui["title"], "Interface work")
+        self.assertEqual(ui["status"], "Done")
+        self.assertEqual(ui["colour"], 2)
+        self.assertEqual(ui["pills"], ["0 Doing", "0 Review", "0 Blocked", "0 Todo", "1 Done"])
+
+    def test_rollup_flag_discovers_sibling_backlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = self._write_board(td, "master", self._board())
+            linked = self._board(done_row(1), title="Linked").replace(
+                "- **Mode:** supervised", f"- **Parent umbrella:** `{board}`")
+            self._write_board(td, "linked", linked)
+            self._write_board(td, "unrelated", self._board(title="Unrelated"))
+
+            plain = run_script("bin/mindmap.py", "--board", board, "--stdout")
+            rollup = run_script("bin/mindmap.py", "--board", board, "--rollup", "--stdout")
+            self.assertEqual(self._data(plain.stdout)["jobs"], [])
+            self.assertEqual([lead["title"] for lead in self._data(rollup.stdout)["jobs"]], ["Linked"])
+            self.assertEqual(rollup.stderr, "")
+
+    def test_missing_and_unreadable_lead_boards_warn_in_map_and_on_stderr(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = self._write_board(td, "master", self._board() + """
+## Groups
+
+| Group | Board |
+|---|---|
+| Pending | missing |
+| Invalid | invalid |
+""")
+            invalid = self._write_board(td, "invalid", "")
+            invalid.write_bytes(b"\xff")
+            result = run_script("bin/mindmap.py", "--board", board, "--rollup", "--stdout")
+            data = self._data(result.stdout)
+            self.assertEqual(len(data["warnings"]), 2)
+            for lead, slug in zip(data["jobs"], ("missing", "invalid")):
+                self.assertEqual(lead["title"], slug)
+                self.assertEqual(lead["status"], "Other")
+                self.assertEqual(lead["sub"], "Board unavailable")
+                warning = dict(lead["fields"])["Board warnings"]
+                self.assertIn("Cannot read Lead board", warning)
+                self.assertIn(f"/{slug}/BOARD.md", warning)
+                self.assertIn(warning, data["warnings"])
+                self.assertIn(f"warning: {warning}", result.stderr)
+            self.assertEqual(len(data["jobs"]), 2)
+            self.assertFalse((Path(td) / "missing").exists())
+            self.assertEqual(invalid.read_bytes(), b"\xff")
+
+    def test_rollup_without_leads_preserves_single_board_output(self):
+        source = self._board(done_row(1))
+        with tempfile.TemporaryDirectory() as td:
+            board = self._write_board(td, "master", source)
+            plain = run_script("bin/mindmap.py", "--board", board, "--stdout")
+            rollup = run_script("bin/mindmap.py", "--board", board, "--rollup", "--stdout")
+        self.assertEqual(plain.stdout, mindmap.render(source)[0] + "\n")
+        self.assertEqual(rollup.stdout, plain.stdout)
+        self.assertEqual(rollup.stderr, "")
+
+    def test_lead_titles_are_escaped_and_lead_boards_cannot_be_overwritten(self):
+        title = self.HOSTILE + " & @@TITLE@@"
+        with tempfile.TemporaryDirectory() as td:
+            child_text = self._board(done_row(1), title=title)
+            child = self._write_board(td, "lead", child_text)
+            board = self._write_board(td, "master", self._board() + """
+## Lead boards
+
+| Board slug |
+|---|
+| lead |
+""")
+            page = run_script("bin/mindmap.py", "--board", board, "--stdout").stdout
+            bad = run_script("bin/mindmap.py", "--board", board, "--out", child, check=False)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("--out must differ from every Lead board", bad.stderr)
+            self.assertEqual(child.read_text(encoding="utf-8"), child_text)
+        self.assertNotIn("<img", page)
+        self.assertEqual(page.count("</script>"), 2)
+        self.assertEqual(self._data(page)["jobs"][0]["title"], title)
+
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
@@ -1046,12 +1166,12 @@ class InstallTests(unittest.TestCase):
 
     def test_install_skill_copies_to_target_dir(self):
         with tempfile.TemporaryDirectory() as td:
-            skills_dir = Path(td) / "skills" / "coord-hybrid"
+            skills_dir = Path(td) / "skills" / "coord-board"
             dest = install.install_skill("claude", skills_dir=str(skills_dir), apply=True)
             self.assertTrue(dest.exists())
             text = dest.read_text(encoding="utf-8")
             self.assertIn("coord-board", text)
-            self.assertNotIn("<coord-hybrid>", text)
+            self.assertNotIn("<coord-board>", text)
             self.assertIn(str(install.ROOT), text)
 
 

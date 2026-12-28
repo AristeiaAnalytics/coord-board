@@ -161,7 +161,7 @@ def atomic_write_json(path, data):
 
 def render_skill_text():
     text = SKILL_SRC.read_text(encoding="utf-8")
-    return text.replace("<coord-hybrid>", str(ROOT))
+    return text.replace("<coord-board>", str(ROOT))
 
 
 def uninstall_hooks(target_path):
@@ -262,7 +262,7 @@ def install_skill(harness, skills_dir=None, apply=False):
     dest_dir = Path(skills_dir).expanduser() if skills_dir else default_dir
     dest = dest_dir / "SKILL.md"
     if not apply:
-        print(f"# Dry run skill -> {dest} (from {SKILL_SRC}, with <coord-hybrid> resolved to {ROOT})")
+        print(f"# Dry run skill -> {dest} (from {SKILL_SRC}, with <coord-board> resolved to {ROOT})")
         return dest
     dest_dir.mkdir(parents=True, exist_ok=True)
     if dest.exists():

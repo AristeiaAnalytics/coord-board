@@ -19,14 +19,14 @@ Heavy SQLite ledgers and strict ceremony slow down supervised work and spawn thr
 1. **Outside-git `BOARD.md`** (`~/.local/share/coord/boards/<slug>/BOARD.md`) — single-writer table of jobs, finish tests, owners, and evidence. Living outside git avoids merge conflicts across worktrees.
 2. **Role-drift guard (`hooks/coord_guard.py`)** — locks chats started with `/coord` so the coordinator dispatches instead of slipping into product edits. Supports expiring overrides (`coord hands-on 30m: <reason>`, alias `coord unlock 30m: <reason>`), immediate `coord delegate-only` (alias `coord lock`), and prompt-count reminders at 12 and 15 turns. Logs exceptions visibly (`DEGRADED`) to `~/.local/share/coord/guard/guard_errors.log`.
 3. **Auto-snapshot (`bin/snapshot.py` + `hooks/auto_snapshot.py`)** — regenerates `HANDOFF.md` on `PostToolUse` / `Stop` (or via `--scan` / macOS `launchd` `WatchPaths` / Linux `systemd` path unit) using SHA-256 content hashes. Reports `dirty: unknown` if `git status` fails (never false `dirty: 0`), warns on malformed rows or incomplete `Done` evidence, and nudges on `Stop` if a worker was dispatched without updating the bound board.
-4. **Program-of-boards `ROLLUP.md`** (optional) — child boards point to `- **Parent umbrella:** <path>` and `auto_snapshot.py` maintains a manifest-hashed `ROLLUP.md` summary table that clears cleanly when child boards are removed.
+4. **`ROLLUP.md`** (optional). Lead boards with a `- **Parent umbrella:** <path>` header feed the master board's summary table, maintained by `auto_snapshot.py`.
 
-## What's new in v0.2
+## Coordination in v0.3
 
-- **Stage 0 Plan Gate.** Before dev on a new board or phase, the coordinator does read-only recon, shows one visual plan in chat (a top-down mind map), and waits for one approval. That approval is the *Authorised Envelope*: waves inside it run without re-asking, except at real gates or `Blocked`.
-- **Zero-token mind map.** `bin/mindmap.py` turns `BOARD.md` into a self-contained interactive `MINDMAP.html`: goal, one branch per job, and scope / finish test / evidence or next leaves. Tap a node for its full text.
-- **Cross-provider routing.** Board jobs go through the host's cross-provider delegation tool on a Cheap / Mid / Strong tier, and the verifier comes from a different provider family than the builder whenever one is available.
-- **Wave rotation.** Around 140k tokens or 8-12 dispatches, the coordinator drains the active wave, archives older `Done` rows with review evidence to `ARCHIVE.md` (`snapshot.py --archive-done`), and continues in a fresh `/coord <slug>` thread.
+- **Stage 0 Plan Gate.** The Coordinator shows the Mind Map in chat and uses an interactive prompt for owner approval. The Coordinator or Lead opens an interactive, clickable or writable prompt on its own thread whenever it needs an owner decision.
+- **Three tiers.** The Coordinator owns the master board and Mind Map. For two or more distinct workstreams, the Coordinator launches one Lead thread per workstream. Each Lead owns its own board and dispatches disposable Workers and independent Verifiers via `delegate_task` in isolated worktrees. Use different provider families for Workers and Verifiers whenever possible.
+- **Zero-token Mind Map.** `bin/mindmap.py` turns `BOARD.md` into a self-contained interactive `MINDMAP.html`. List Lead boards in a `## Lead boards` or `## Groups` table with a `Board path` or `Board slug` column to include their counts, status and last update. Pass `--rollup` to also find sibling boards with a matching `Parent umbrella` header. The Coordinator refreshes the map at Lead milestones and on handoff or rotation.
+- **Wave Break and rotation.** End the turn after dispatching a wave or recording its receipts so Codex and other Stop-hook harnesses can snapshot and generate handoffs. Around 140k tokens or 8-12 dispatches, the Coordinator and each Lead drain their wave, archive older verified jobs and continue in a fresh `/coord <slug>` thread.
 - **More harnesses.** `install.py` accepts `--harness antigravity` and `--harness gemini`, plus `--install-launchd` for a macOS `WatchPaths` watcher.
 
 Plan, routing, and rotation are coordinator instructions in `SKILL.md`, not mechanically enforced.
@@ -38,7 +38,7 @@ coord-board/
   bin/
     boards.py            # Resolve/list boards by cwd, worktree, or slug
     snapshot.py          # Board -> HANDOFF.md generator, --check, --archive-done
-    mindmap.py           # Board -> interactive MINDMAP.html generator, --out, --stdout
+    mindmap.py           # Board -> interactive MINDMAP.html generator, --rollup, --out, --stdout
     install.py           # Idempotent hook & SKILL.md installer, --install-launchd, --uninstall-launchd, --doctor, --uninstall
   hooks/
     coord_guard.py       # /coord drift guard, expiring overrides, --check-session, DEGRADED logging
@@ -85,7 +85,7 @@ coord-board/
    - Run **`/handoff`** inside a warm `/coord` chat to refresh `HANDOFF.md`, check for running workers, and print the short `/coord <slug>` line for the next chat.
 6. See the whole board as an interactive mind map (`Branch Map` or `Goal-on-Top`). This writes `MINDMAP.html` beside the board; use `--out <path>` or `--stdout` to send it elsewhere, and re-run it after the board changes:
    ```bash
-   python3 -B bin/mindmap.py --board ~/.local/share/coord/boards/my-project/BOARD.md
+   python3 -B bin/mindmap.py --board ~/.local/share/coord/boards/my-project/BOARD.md --rollup
    ```
 7. Between waves, archive older `Done` rows into the sibling `ARCHIVE.md`. `--keep-done N` keeps the last N `Done` rows in board order, not by completion time (default 3). Older `Done` rows without both an artifact/revision reference and review evidence stay on `BOARD.md`:
    ```bash

@@ -7,7 +7,7 @@
 - **Mode:** supervised
 - **Authorised envelope:** <not approved yet; after the Stage 0 `go`: approved waves/scope + date>
 - **Model routing:** Cheap = checks, Mid = builds/fixes, Strong = hard bugs/architecture; verifier from a different provider family than the builder
-- **Updated:** <YYYY-MM-DD HH:MM AEST>
+- **Updated:** <YYYY-MM-DD HH:MM TZ>
 - **Desks:** 0/3
 - **Checkpoint:** 0/10 dispatches; next check after 10 dispatches or 2h
 
@@ -23,7 +23,7 @@
 
 - Workers own only the paths / worktrees listed for their job.
 - Real gates needing the owner: live deploy/publish, extra spend, external emails/messages, irreversible deletes, schema/data migrations, new unapproved phase.
-- <Add any person/ownership boundaries, e.g. "Do not touch tools/ceo-command-centre/.">
+- <Add any ownership or path boundaries.>
 
 ## External / non-git state
 
@@ -34,7 +34,7 @@
 ## Jobs
 
 Status is one of: `Todo`, `Doing`, `Review`, `Blocked`, `Done`.
-`Done` means independently verified with evidence. Only the coordinator edits this board.
+`Done` means independently verified with evidence. The Coordinator edits the master board and each Lead edits its own board.
 Keep this heading and all 8 columns exactly as they are; `snapshot.py` parses them.
 
 | ID | Job | Owner thread | Status | Paths / worktree | Finish test | Evidence | Next |

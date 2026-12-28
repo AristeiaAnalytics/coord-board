@@ -162,6 +162,13 @@ def parse_jobs(jobs_section):
     return jobs, parse_warnings
 
 
+def parse_board(text):
+    """Parse board text without reading or writing any files."""
+    sections = parse_sections(text)
+    jobs, warnings = parse_jobs(sections.get("Jobs", ""))
+    return sections, jobs, warnings
+
+
 def is_empty(value):
     return value.strip() in ("", "—", "-", "none", "None")
 
@@ -523,8 +530,7 @@ def main(argv=None):
         print(f"snapshot: cannot read board {board_path}: {exc}", file=sys.stderr)
         return 2
 
-    sections = parse_sections(text)
-    jobs, parse_warnings = parse_jobs(sections.get("Jobs", ""))
+    sections, jobs, parse_warnings = parse_board(text)
     warnings = validate(sections, jobs, parse_warnings)
     repos = args.repo if args.repo else parse_repos_from_board(text)
 
@@ -546,8 +552,7 @@ def main(argv=None):
         if content_hash(latest_text) != source_hash:
             text = latest_text
             source_hash = content_hash(text)
-            sections = parse_sections(text)
-            jobs, parse_warnings = parse_jobs(sections.get("Jobs", ""))
+            sections, jobs, parse_warnings = parse_board(text)
             warnings = validate(sections, jobs, parse_warnings)
             repos = args.repo if args.repo else parse_repos_from_board(text)
             handoff = render(board_path, sections, jobs, warnings, repos, args.reason, args.max_log, source_hash=source_hash)

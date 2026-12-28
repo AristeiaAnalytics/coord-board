@@ -2,12 +2,15 @@
 """Generate an interactive MINDMAP.html from a coord BOARD.md. Zero tokens, stdlib only.
 
 Usage:
-  mindmap.py --board <path/to/BOARD.md> [--out <path/to/MINDMAP.html>] [--stdout]
+  mindmap.py --board <path/to/BOARD.md> [--rollup] [--out <path/to/MINDMAP.html>] [--stdout]
 
 The map is the goal, one colour-coded branch per job, and three leaves per job
 (scope, finish test, evidence or next). Cards show short text; tapping a node shows
 the full text. BOARD.md is only ever read. The page is self-contained: no network
 calls, and board text only reaches the DOM through textContent.
+
+Lead boards listed in a Groups or Lead boards table are included automatically.
+--rollup also discovers sibling boards with a matching Parent umbrella header.
 
 Exit codes: 0 ok (parse warnings go to stderr and onto the map), 2 board unreadable
 or output unwritable.
@@ -17,6 +20,7 @@ import argparse
 import html
 import json
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -25,6 +29,9 @@ sys.path.insert(0, str(HERE))
 import snapshot  # noqa: E402
 
 CHART_COLOURS = 6
+LEAD_COLOURS = {"Blocked": 5, "Doing": 1, "Review": 4, "Todo": 3, "Done": 2, "Other": 3}
+LEAD_STATUS_PRIORITY = ("Blocked", "Doing", "Review", "Todo", "Done")
+BOARD_COLUMNS = {"board", "lead board", "board path", "board slug", "board path/slug", "path", "slug", "path/slug"}
 TITLE_RE = re.compile(r"^#\s+(.+?)\s*$", re.M)
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 BULLET_RE = re.compile(r"^\s*[-*]\s+(.+?)\s*$")
@@ -111,8 +118,12 @@ def plural(count, noun):
     return f"{count} {noun}" + ("" if count == 1 else "s")
 
 
+def status_counts(jobs):
+    return {s: sum(j["status"] == s for j in jobs) for s in snapshot.STATUSES}
+
+
 def status_summary(jobs):
-    counts = {s: sum(j["status"] == s for j in jobs) for s in snapshot.STATUSES}
+    counts = status_counts(jobs)
     parts = [f"{counts[s]} {s}" for s in ("Done", "Doing", "Review", "Blocked", "Todo")
              if counts[s] or s in ("Done", "Doing", "Todo")]
     other = len(jobs) - sum(counts.values())
@@ -160,17 +171,133 @@ def job_node(index, job):
     }
 
 
-def build_map(text):
-    """Turn board text into the plain-data tree the page draws."""
-    text = COMMENT_RE.sub("", text)
-    sections = snapshot.parse_sections(text)
-    jobs, warnings = snapshot.parse_jobs(sections.get("Jobs", ""))
-    if "Jobs" not in sections:
-        warnings.append("missing section: ## Jobs")
-
+def board_title(text):
     m = TITLE_RE.search(text)
     title = re.sub(r"^BOARD\s*[—–:-]\s*", "", clean(m.group(1)), flags=re.I) if m else ""
-    title = title or "Untitled board"
+    return title or "Untitled board"
+
+
+def lead_references(text):
+    for heading, section in snapshot.parse_sections(COMMENT_RE.sub("", text)).items():
+        if heading.casefold() not in ("groups", "lead boards"):
+            continue
+        column = None
+        for line in section.splitlines():
+            if not line.lstrip().startswith("|"):
+                continue
+            cells = snapshot.split_markdown_row(line)
+            if column is None:
+                labels = [re.sub(r"\s*/\s*", "/", clean(cell).casefold()) for cell in cells]
+                column = next((i for i, label in enumerate(labels) if label in BOARD_COLUMNS), None)
+            elif column < len(cells) and not snapshot.is_separator_row(cells):
+                cell = cells[column].strip()
+                link = re.fullmatch(r"\[[^\]]+\]\((.+)\)", cell)
+                reference = (link.group(1) if link else cell).strip().strip("<>`")
+                if not snapshot.is_empty(reference):
+                    yield reference
+
+
+def read_lead_board(path):
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError("expected a regular board file")
+    return path.read_text(encoding="utf-8")
+
+
+def lead_sources(board_path, text, rollup):
+    """Read declared Lead boards and optionally discover existing parent links."""
+    sources = {}
+    for reference in lead_references(text):
+        path = Path(reference)
+        try:
+            path = path.expanduser()
+            explicit_path = "/" in reference or "\\" in reference or path.suffix.lower() == ".md"
+            if not explicit_path and not path.is_absolute():
+                path = board_path.parent.parent / path / "BOARD.md"
+            else:
+                path = board_path.parent / path
+                if path.suffix.lower() != ".md":
+                    path /= "BOARD.md"
+            path = path.resolve()
+            if path not in sources:
+                sources[path] = (read_lead_board(path), "")
+        except (OSError, RuntimeError, ValueError) as exc:
+            sources[path] = ("", f"Cannot read Lead board {short_path(str(path))}: {exc}")
+
+    if rollup:
+        for candidate in sorted(board_path.parent.parent.glob("*/BOARD.md")):
+            try:
+                path = candidate.resolve()
+                if path == board_path or path in sources:
+                    continue
+                child_text = read_lead_board(path)
+                parent = meta(child_text, "Parent umbrella").strip("`")
+                if parent and Path(parent).expanduser().resolve() == board_path:
+                    sources[path] = (child_text, "")
+            except (OSError, RuntimeError, ValueError):
+                # A sibling with no readable backlink cannot be identified as a Lead.
+                continue
+    return sources
+
+
+def lead_node(index, path, text, read_warning):
+    text = COMMENT_RE.sub("", text)
+    sections, jobs, warnings = snapshot.parse_board(text)
+    counts = status_counts(jobs)
+    count_labels = [f"{count} {name}" for name, count in counts.items()]
+    updated = meta(text, "Updated") or meta(text, "Last updated") or "Not recorded"
+    if read_warning:
+        title = path.parent.name if path.name == "BOARD.md" else path.name
+        status, sub, pills = "Other", "Board unavailable", ["Warning"]
+        warnings = [read_warning]
+    else:
+        title = board_title(text)
+        status = next((s for s in LEAD_STATUS_PRIORITY if counts[s]), "Other" if jobs else "Todo")
+        sub = "Last updated: " + shorten(clean(updated), 72)
+        if "Jobs" not in sections:
+            warnings.append("missing section: ## Jobs")
+        pills = count_labels + ([plural(len(warnings), "board warning")] if warnings else [])
+
+    details = fields(("Board", short_path(str(path))), ("Status", status))
+    if not read_warning:
+        details += fields(("Last updated", updated), ("Job counts", " · ".join(count_labels)))
+    if warnings:
+        details += fields(("Board warnings", "\n".join(warnings)))
+
+    label = "Warning" if read_warning else "Finish Line"
+    value = read_warning or sections.get("Finish line", "")
+    return {
+        "id": f"lead-{index}",
+        "colour": LEAD_COLOURS[status],
+        "status": status,
+        "kicker": f"Lead · {'WARNING' if read_warning else status.upper()}",
+        "title": shorten(title, 80),
+        "heading": title,
+        "sub": sub,
+        "pills": pills,
+        "fields": details,
+        "leaves": [{
+            "id": f"lead-{index}-detail",
+            "title": label,
+            "sub": shorten(clean(value), 78) or "Not set",
+            "heading": f"{title} · {label}",
+            "fields": fields((label, value)),
+        }],
+    }, warnings
+
+
+def build_map(text, leads=None):
+    """Turn board text into the plain-data tree the page draws."""
+    text = COMMENT_RE.sub("", text)
+    sections, jobs, warnings = snapshot.parse_board(text)
+    if "Jobs" not in sections:
+        warnings.append("missing section: ## Jobs")
+    branches = [job_node(i, job) for i, job in enumerate(jobs)]
+    for i, (path, (child_text, read_warning)) in enumerate((leads or {}).items()):
+        branch, child_warnings = lead_node(i, path, child_text, read_warning)
+        branches.append(branch)
+        warnings.extend(w if read_warning else f"{branch['heading']}: {w}" for w in child_warnings)
+
+    title = board_title(text)
     goal = sections.get("Goal", "")
     constraints = sections.get("Constraints and real gates", "")
     blocked = sections.get("Blocked / decisions needed", "")
@@ -204,7 +331,7 @@ def build_map(text):
             "heading": title,
             "fields": details,
         },
-        "jobs": [job_node(i, job) for i, job in enumerate(jobs)],
+        "jobs": branches,
     }
 
 
@@ -216,8 +343,8 @@ def safe_json(data):
     return out
 
 
-def render(text):
-    data = build_map(text)
+def render(text, leads=None):
+    data = build_map(text, leads)
     slots = {"@@TITLE@@": html.escape(data["title"]), "@@DATA@@": safe_json(data)}
     # One pass, so board text that looks like a slot is never expanded.
     return re.sub(r"@@(?:TITLE|DATA)@@", lambda m: slots[m.group(0)], TEMPLATE), data
@@ -668,6 +795,7 @@ TEMPLATE = r"""<!doctype html>
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--board", required=True, help="Path to BOARD.md")
+    parser.add_argument("--rollup", action="store_true", help="Also find sibling Lead boards by their Parent umbrella header")
     parser.add_argument("--out", help="Output HTML path (default: MINDMAP.html beside BOARD.md)")
     parser.add_argument("--stdout", action="store_true", help="Print the HTML instead of writing it")
     args = parser.parse_args(argv)
@@ -682,7 +810,10 @@ def main(argv=None):
         print(f"mindmap: cannot read board {board_path}: {exc}", file=sys.stderr)
         return 2
 
-    page, data = render(text)
+    leads = lead_sources(board_path.resolve(), text, args.rollup)
+    if not args.stdout and out_path.resolve() in leads:
+        parser.error("--out must differ from every Lead board")
+    page, data = render(text, leads)
     for warning in data["warnings"]:
         print(f"warning: {warning}", file=sys.stderr)
     if args.stdout:
@@ -695,7 +826,9 @@ def main(argv=None):
     except OSError as exc:
         print(f"mindmap: cannot write {out_path}: {exc}", file=sys.stderr)
         return 2
-    print(f"mindmap: wrote {out_path} ({len(data['jobs'])} jobs)")
+    jobs = len(data["jobs"]) - len(leads)
+    rollup = f", {plural(len(leads), 'Lead board')}" if leads else ""
+    print(f"mindmap: wrote {out_path} ({jobs} jobs{rollup})")
     return 0
 
 
