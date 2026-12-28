@@ -650,6 +650,32 @@ class MindmapTests(unittest.TestCase):
                 row = f"| J1 | Job | me | {status} | src | Pass | {evidence} | Next |\n"
                 self.assertEqual(mindmap.render(self._board(row))[1]["jobs"][0]["chip"][0], label)
 
+    def test_page_puts_board_text_in_the_dom_only_as_text_content(self):
+        page = mindmap.render(self._board(self._rows(1), title="Secret plan"))[0]
+        template = page.split('<script type="application/json"')[0]
+        self.assertNotIn("Secret plan", template)
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "createTextNode", "el.title",
+                     "setAttribute('aria-label', label)"):
+            with self.subTest(sink):
+                self.assertNotIn(sink, page)
+
+    def test_negated_pass_evidence_is_never_passed(self):
+        for evidence in ("did not pass", "not passed", "failed to pass", "didn't pass", "didn’t pass",
+                         "does not yet pass", "never passed", "no tests passed", "cannot pass"):
+            with self.subTest(evidence):
+                row = f"| J1 | Job | me | Done | src | Pass | run.log: {evidence} | Next |\n"
+                self.assertEqual(mindmap.render(self._board(row))[1]["jobs"][0]["chip"][0], "Done")
+
+    def test_lead_with_a_failed_or_blocked_job_is_never_not_started(self):
+        for status, label in (("Failed", "Failed"), ("Failed check", "Failed"), ("**Blocked**", "Blocked")):
+            with self.subTest(status):
+                data = mindmap.render(self._board(), self._leads_of(status, "Todo"))[1]
+                self.assertEqual(data["branches"][0]["state"], label)
+                self.assertEqual(data["jobs"][0]["status"], label)
+
+    def _leads_of(self, *statuses):
+        return {Path("/boards/w/BOARD.md"): (self._board(self._rows(len(statuses), statuses)), "")}
+
 
 class GuardTests(unittest.TestCase):
     def setUp(self):

@@ -18,7 +18,6 @@ or output unwritable.
 """
 
 import argparse
-import html
 import json
 import math
 import re
@@ -31,8 +30,8 @@ sys.path.insert(0, str(HERE))
 import snapshot  # noqa: E402
 
 CHART_COLOURS = 6
-LEAD_COLOURS = {"Blocked": 5, "Doing": 1, "Review": 4, "Todo": 3, "Done": 2, "Other": 3}
-LEAD_STATUS_PRIORITY = ("Blocked", "Doing", "Review", "Todo", "Done")
+LEAD_COLOURS = {"Blocked": 5, "Failed": 5, "Doing": 1, "Review": 4, "Todo": 3, "Done": 2, "Other": 3}
+LEAD_STATUS_PRIORITY = ("Blocked", "Failed", "Doing", "Review", "Todo", "Done")
 # Own jobs hang off one branch per status: key, title, tone, trunk style, badge.
 GROUPS = (
     ("Blocked", "Blocked", "bad", "main", "!"),
@@ -46,6 +45,7 @@ GROUPS = (
 )
 LEAD_STATES = {
     "Blocked": ("Blocked", "bad", "main"),
+    "Failed": ("Failed", "bad", "main"),
     "Doing": ("In progress", "active", "main"),
     "Review": ("Checking", "warn", "main"),
     "Todo": ("Up next", "idle", "dashed"),
@@ -63,7 +63,8 @@ CHIPS = {
 }
 FAILED_RE = re.compile(r"\b(?:fail(?:ed|s|ure)?|rejected)\b", re.I)
 PARKED_RE = re.compile(r"\b(?:parked|paused|on hold|deferred|cancell?ed|dropped|withdrawn)\b", re.I)
-MIXED_RE = re.compile(r"\b(?:fail\w*|inconclusive|not ready|unverified|not verified)\b", re.I)
+MIXED_RE = re.compile(r"\b(?:fail\w*|inconclusive|not ready|unverified|not verified"
+                      r"|(?:not|never|no|without|cannot|\w+n['’]t)(?:\s+\w+){0,3}?\s+pass(?:e[sd]|ing)?)\b", re.I)
 
 # Layout, in map pixels. Every box has a fixed size, so geometry is settled here
 # (and unit tested) and the page only places what it is given.
@@ -327,6 +328,9 @@ def lead_node(index, path, text, read_warning):
     sections, jobs, warnings = snapshot.parse_board(text)
     counts = status_counts(jobs)
     count_labels = [f"{count} {name}" for name, count in counts.items()]
+    states = [job_state(j) for j in jobs]
+    if "Failed" in states:
+        count_labels.append(f"{states.count('Failed')} Failed")
     updated = meta(text, "Updated") or meta(text, "Last updated") or "Not recorded"
     if read_warning:
         title = path.parent.name if path.name == "BOARD.md" else path.name
@@ -334,7 +338,7 @@ def lead_node(index, path, text, read_warning):
         warnings = [read_warning]
     else:
         title = board_title(text)
-        status = next((s for s in LEAD_STATUS_PRIORITY if counts[s]), "Other" if jobs else "Todo")
+        status = next((s for s in LEAD_STATUS_PRIORITY if s in states), "Other" if jobs else "Todo")
         sub = "Last updated: " + shorten(clean(updated), 72)
         if "Jobs" not in sections:
             warnings.append("missing section: ## Jobs")
@@ -601,7 +605,7 @@ def safe_json(data):
 
 def render(text, leads=None):
     data = build_map(text, leads)
-    slots = {"@@TITLE@@": html.escape(data["title"]), "@@DATA@@": safe_json(data)}
+    slots = {"@@DATA@@": safe_json(data)}
     # One pass, so board text that looks like a slot is never expanded.
     return re.sub(r"@@(?:TITLE|DATA)@@", lambda m: slots[m.group(0)], TEMPLATE), data
 
@@ -611,7 +615,7 @@ TEMPLATE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Mind Map · @@TITLE@@</title>
+<title>Mind Map</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; }
@@ -855,7 +859,7 @@ TEMPLATE = r"""<!doctype html>
     for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
       if (/^`[^`]+`$/.test(part)) add(parent, 'code', '', part.slice(1, -1));
       else if (/^\*\*[^*]+\*\*$/.test(part)) add(parent, 'strong', '', part.slice(2, -2));
-      else if (part) parent.appendChild(document.createTextNode(part));
+      else if (part) add(parent, 'span', '', part);
     }
   }
 
@@ -931,18 +935,16 @@ TEMPLATE = r"""<!doctype html>
     inspector.style.top = Math.max(10, Math.min(wanted, app.clientHeight - inspector.offsetHeight - 10)) + 'px';
   }
 
-  function makeNode(node, className, label) {
+  function makeNode(node, className) {
     const el = pickable(add(stage, 'button', 'node ' + className), node);
     const [x, y, w, h] = boxes[node.id];
     Object.assign(el.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
-    el.title = node.heading || node.title;
-    el.setAttribute('aria-label', label);
     return el;
   }
 
   function drawHero() {
     const root = BOARD.root;
-    const el = makeNode(root, 'hero', `The goal: ${root.card}. ${root.progress}`);
+    const el = makeNode(root, 'hero');
     add(el, 'span', 'hero-kicker', 'The goal');
     add(el, 'span', 'hero-text clamp', root.card);
     add(el, 'span', 'hero-pill', root.progress);
@@ -950,7 +952,7 @@ TEMPLATE = r"""<!doctype html>
 
   function drawBranch(branch) {
     const node = nodes.get(branch.id);
-    const el = makeNode(node, `pill t-${branch.tone} k-${branch.trunk}`, `${branch.title}: ${branchState(branch)}`);
+    const el = makeNode(node, `pill t-${branch.tone} k-${branch.trunk}`);
     const badge = add(el, 'span', 'badge', branch.badge);
     const svg = addSvg(badge, 'svg', { viewBox: '0 0 28 28', 'aria-hidden': 'true' });
     addSvg(svg, 'circle', { cx: 14, cy: 14, r: 12.5 });
@@ -969,7 +971,7 @@ TEMPLATE = r"""<!doctype html>
   }
 
   function drawCard(node) {
-    const el = makeNode(node, `card t-${node.chip[1]}`, `${node.title}: ${node.chip[0] || 'To do'}`);
+    const el = makeNode(node, `card t-${node.chip[1]}`);
     add(el, 'span', 'card-text clamp', node.card);
     addChip(el, node.chip);
   }
@@ -1091,6 +1093,7 @@ TEMPLATE = r"""<!doctype html>
   document.addEventListener('keydown', event => { if (event.key === 'Escape') closeInspector(); });
 
   $('board-title').textContent = BOARD.title;
+  document.querySelector('title').textContent = 'Mind Map · ' + BOARD.title;
   $('btn-radial').addEventListener('click', () => setView('radial'));
   $('btn-list').addEventListener('click', () => setView('list'));
   $('btn-fit').addEventListener('click', () => { touched = true; fit(); });
