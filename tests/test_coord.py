@@ -415,6 +415,63 @@ class MindmapTests(unittest.TestCase):
         self.assertEqual(ui["colour"], 2)
         self.assertEqual(ui["pills"], ["0 Doing", "0 Review", "0 Blocked", "0 Todo", "1 Done"])
 
+    def test_trailing_slash_slug_resolves_to_sibling_board(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = self._write_board(td, "master", self._board() + """
+## Groups
+
+| Group | Board |
+|---|---|
+| Vision | `lv-vision/` |
+""")
+            child = self._write_board(td, "lv-vision", self._board(title="Vision"))
+
+            result = run_script("bin/mindmap.py", "--board", board, "--stdout")
+            lead, = self._data(result.stdout)["jobs"]
+            self.assertEqual(lead["title"], "Vision")
+            self.assertEqual(dict(lead["fields"])["Board"], mindmap.short_path(str(child.resolve())))
+            self.assertEqual(result.stderr, "")
+
+    def test_rollup_deduplicates_group_references_and_backlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = self._write_board(td, "master", self._board() + """
+## Groups
+
+| Group | Board |
+|---|---|
+| Linked | linked/ |
+| Same board | ../linked/BOARD.md |
+""")
+            linked = self._board(title="Linked").replace(
+                "- **Mode:** supervised", f"- **Parent umbrella:** `{board.resolve()}`")
+            self._write_board(td, "linked", linked)
+
+            result = run_script("bin/mindmap.py", "--board", board, "--rollup", "--stdout")
+            self.assertEqual([lead["title"] for lead in self._data(result.stdout)["jobs"]], ["Linked"])
+            self.assertEqual(result.stderr, "")
+
+    def test_ignores_unrelated_tables_in_lead_sections(self):
+        for heading in ("Groups", "Lead boards"):
+            with self.subTest(heading=heading), tempfile.TemporaryDirectory() as td:
+                board = self._write_board(td, "master", self._board() + f"""
+## {heading}
+
+| Group | Board slug |
+|---|---|
+| Vision | vision |
+
+| Component | Path |
+|---|---|
+| Web | src/web |
+| Labels | Board slug |
+| API | src/api |
+""")
+                self._write_board(td, "vision", self._board(title="Vision"))
+
+                result = run_script("bin/mindmap.py", "--board", board, "--stdout")
+                self.assertEqual([lead["title"] for lead in self._data(result.stdout)["jobs"]], ["Vision"])
+                self.assertEqual(result.stderr, "")
+
     def test_rollup_flag_discovers_sibling_backlinks(self):
         with tempfile.TemporaryDirectory() as td:
             board = self._write_board(td, "master", self._board())

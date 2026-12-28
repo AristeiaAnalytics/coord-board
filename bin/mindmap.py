@@ -31,7 +31,7 @@ import snapshot  # noqa: E402
 CHART_COLOURS = 6
 LEAD_COLOURS = {"Blocked": 5, "Doing": 1, "Review": 4, "Todo": 3, "Done": 2, "Other": 3}
 LEAD_STATUS_PRIORITY = ("Blocked", "Doing", "Review", "Todo", "Done")
-BOARD_COLUMNS = {"board", "lead board", "board path", "board slug", "board path/slug", "path", "slug", "path/slug"}
+BOARD_COLUMNS = {"board", "lead board", "board path", "board slug", "board path/slug"}
 TITLE_RE = re.compile(r"^#\s+(.+?)\s*$", re.M)
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 BULLET_RE = re.compile(r"^\s*[-*]\s+(.+?)\s*$")
@@ -181,15 +181,19 @@ def lead_references(text):
     for heading, section in snapshot.parse_sections(COMMENT_RE.sub("", text)).items():
         if heading.casefold() not in ("groups", "lead boards"):
             continue
+        header_seen = False
         column = None
         for line in section.splitlines():
             if not line.lstrip().startswith("|"):
+                header_seen = False
+                column = None
                 continue
             cells = snapshot.split_markdown_row(line)
-            if column is None:
+            if not header_seen:
+                header_seen = True
                 labels = [re.sub(r"\s*/\s*", "/", clean(cell).casefold()) for cell in cells]
                 column = next((i for i, label in enumerate(labels) if label in BOARD_COLUMNS), None)
-            elif column < len(cells) and not snapshot.is_separator_row(cells):
+            elif column is not None and column < len(cells) and not snapshot.is_separator_row(cells):
                 cell = cells[column].strip()
                 link = re.fullmatch(r"\[[^\]]+\]\((.+)\)", cell)
                 reference = (link.group(1) if link else cell).strip().strip("<>`")
@@ -210,12 +214,14 @@ def lead_sources(board_path, text, rollup):
         path = Path(reference)
         try:
             path = path.expanduser()
-            explicit_path = "/" in reference or "\\" in reference or path.suffix.lower() == ".md"
+            board_file = not reference.endswith("/") and path.suffix.lower() == ".md"
+            relative = reference.rstrip("/")
+            explicit_path = "/" in relative or "\\" in reference or relative in (".", "..") or board_file
             if not explicit_path and not path.is_absolute():
                 path = board_path.parent.parent / path / "BOARD.md"
             else:
                 path = board_path.parent / path
-                if path.suffix.lower() != ".md":
+                if not board_file:
                     path /= "BOARD.md"
             path = path.resolve()
             if path not in sources:
