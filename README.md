@@ -83,7 +83,7 @@ coord-board/
    - Run **`/coord`** inside the project folder to match the board from `- **Repo(s):**` via `bin/boards.py --cwd .` (or see a numbered list if 0 or >1 match).
    - Run **`/coord <name>`** to jump straight to a specific board (exact match, or lists candidates if ambiguous).
    - Run **`/handoff`** inside a warm `/coord` chat to refresh `HANDOFF.md`, check for running workers, and print the short `/coord <slug>` line for the next chat.
-6. See the whole board as an interactive mind map (`Branch Map` or `Goal-on-Top`). This writes `MINDMAP.html` beside the board; use `--out <path>` or `--stdout` to send it elsewhere, and re-run it after the board changes:
+6. See the whole board as an interactive radial mind map: the goal in the centre, a branch per Lead board and per status, and a card per job. Tap anything for its full text, or switch to `List`. This writes `MINDMAP.html` beside the board; use `--out <path>` or `--stdout` to send it elsewhere, and re-run it after the board changes:
    ```bash
    python3 -B bin/mindmap.py --board ~/.local/share/coord/boards/my-project/BOARD.md --rollup
    ```

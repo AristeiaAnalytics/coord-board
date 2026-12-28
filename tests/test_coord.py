@@ -337,8 +337,8 @@ class MindmapTests(unittest.TestCase):
             page = run_script("bin/mindmap.py", "--board", board, "--stdout").stdout
             self.assertEqual([p.name for p in Path(td).iterdir()], ["BOARD.md"])
         self.assertTrue(page.startswith("<!doctype html>"))
-        self.assertIn(">Branch Map</button>", page)
-        self.assertIn(">Goal-on-Top</button>", page)
+        self.assertIn(">Radial</button>", page)
+        self.assertIn(">List</button>", page)
         self.assertNotRegex(page, r"\d\s*[sld]?vh\b")
         self.assertNotRegex(page, r"(?<![-\w])height:\s*100%")
         self.assertNotRegex(page, r"(?m)^\s*(?:html|body)[^{]*\{[^}]*background")
@@ -544,6 +544,111 @@ class MindmapTests(unittest.TestCase):
         self.assertNotIn("<img", page)
         self.assertEqual(page.count("</script>"), 2)
         self.assertEqual(self._data(page)["jobs"][0]["title"], title)
+
+    def _rows(self, count, statuses=("Done", "Doing", "Review", "Blocked", "Todo", "Parked by owner", "Failed check")):
+        return "".join(
+            f"| J{i} | Build part {i} | alpha | {statuses[i % len(statuses)]} | src/{i} | Pass | checked abc1234 | Next |\n"
+            for i in range(count))
+
+    def _leads(self, *counts):
+        return {Path(f"/boards/w{i}/BOARD.md"): (self._board(self._rows(n), title=f"Stream {i}"), "")
+                for i, n in enumerate(counts)}
+
+    @staticmethod
+    def _trace(d):
+        """Sample points along an absolute M/C/Q/H/V path."""
+        tokens = d.split()
+        x = y = 0.0
+        points = []
+        while tokens:
+            command = tokens.pop(0)
+            size = {"M": 2, "C": 6, "Q": 4, "H": 1, "V": 1}[command]
+            n = [float(tokens.pop(0)) for _ in range(size)]
+            if command == "M":
+                x, y = n
+                points.append((x, y))
+                continue
+            curve = {"H": [x, y, n[0], y], "V": [x, y, x, n[0]]}.get(command, [x, y, *n])
+            curve = list(zip(curve[::2], curve[1::2]))
+            for step in range(1, 41):
+                level, t = curve, step / 40
+                while len(level) > 1:
+                    level = [(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t) for a, b in zip(level, level[1:])]
+                points.append(level[0])
+            x, y = curve[-1]
+        return points
+
+    def test_layout_places_every_node_without_overlaps_or_crossed_lines(self):
+        unavailable = {Path("/boards/gone/BOARD.md"): ("", "Cannot read Lead board")}
+        cases = {
+            "0 jobs": (0, {}), "1 job": (1, {}), "5 jobs": (5, {}), "16 jobs": (16, {}), "60 jobs": (60, {}),
+            "1 lead": (0, self._leads(4)), "empty lead": (0, self._leads(0)),
+            "rollup": (16, {**self._leads(3, 8, 4, 7, 6, 5), **unavailable}),
+            "uneven": (3, self._leads(0, 30, 1, 0, 12, 2, 9, 1, 1)),
+        }
+        for name, (count, leads) in cases.items():
+            with self.subTest(name):
+                data = mindmap.render(self._board(self._rows(count)), leads)[1]
+                json.dumps(data["layout"], allow_nan=False)
+                layout, boxes = data["layout"], data["layout"]["boxes"]
+                expected = {"goal"} | {b["id"] for b in data["branches"]} | {n["id"] for n in data["jobs"]}
+                expected |= {card["id"] for n in data["jobs"] for card in n.get("cards", [])}
+                self.assertEqual(set(boxes), expected if data["branches"] else {"goal", "empty"})
+                drawn = [card for b in data["branches"] for card in b["cards"]]
+                self.assertEqual(len(drawn), len(set(drawn)))
+
+                pills = {b["id"] for b in data["branches"]}
+                # Cards include the status chip that straddles their top edge.
+                solid = {k: (x, y - (9 if k in drawn else 0), x + w, y + h) for k, (x, y, w, h) in boxes.items()}
+                for key, (x1, y1, x2, y2) in solid.items():
+                    self.assertTrue(0 <= x1 and 0 <= y1 and x2 <= layout["w"] and y2 <= layout["h"], key)
+                    for other, (a1, b1, a2, b2) in solid.items():
+                        if key < other:
+                            self.assertFalse(x1 < a2 and a1 < x2 and y1 < b2 and b1 < y2, (key, other))
+                for edge in layout["edges"]:
+                    self.assertRegex(edge["d"], r"^M(?: (?:[MCQHV]|-?\d+\.\d))+$")
+                    points = self._trace(edge["d"])
+                    hits = {k for k, (x, y, w, h) in boxes.items() for px, py in points
+                            if x + 1 < px < x + w - 1 and y + 1 < py < y + h - 1}
+                    if edge["kind"] == "twig":
+                        self.assertLessEqual(hits, pills)  # a spine starts behind its own pill
+                        self.assertLessEqual(len(hits), 1)
+                    else:
+                        self.assertEqual(hits, set())
+                self.assertEqual(sum(e["kind"] != "twig" for e in layout["edges"]), len(pills))
+                self.assertEqual(sum(e["kind"] == "twig" for e in layout["edges"]), len(drawn))
+
+    def test_rolled_up_map_is_compact_landscape_and_balanced(self):
+        layout = mindmap.render(self._board(self._rows(16)), self._leads(3, 8, 4, 7, 6, 5))[1]["layout"]
+        self.assertGreater(layout["w"], layout["h"])
+        # On-screen height once fitted to a 1440px wide window.
+        self.assertLessEqual(layout["h"] * min(1, 1440 / layout["w"]), 950)
+        x, _, w, _ = layout["boxes"]["goal"]
+        self.assertLess(abs(x + w / 2 - layout["w"] / 2), layout["w"] * 0.15)
+
+    def test_branches_group_own_jobs_and_summarise_leads(self):
+        data = mindmap.render(self._board(self._rows(7)), self._leads(4, 0))[1]
+        first, empty, *groups = data["branches"]
+        self.assertEqual((first["id"], first["badge"], first["state"], first["progress"], first["tone"], first["trunk"]),
+                         ("lead-0", "1", "Blocked", "1 of 4 done", "bad", "main"))
+        self.assertEqual((empty["state"], empty["progress"], empty["trunk"]), ("Not started", "No jobs yet", "dashed"))
+        self.assertEqual([g["title"] for g in groups],
+                         ["Blocked", "Failed", "Being checked", "In progress", "Up next", "Parked", "Done"])
+        self.assertEqual(data["root"]["progress"], "1 of 2 streams blocked")
+        self.assertEqual(data["root"]["card"], "Ship it.")
+        card = data["jobs"][-2]["cards"][0]
+        self.assertEqual(dict(card["fields"])["Evidence"], "checked abc1234")
+        self.assertEqual(mindmap.render(self._board(self._rows(7, ("Done",))))[1]["root"]["progress"], "7 of 7 jobs done")
+
+    def test_chips_claim_a_pass_only_with_clean_review_evidence(self):
+        for status, evidence, label in (
+                ("Done", "verified in run.log", "Passed"), ("Done", "—", "Done"),
+                ("Done", "independent check in run.log: FAIL, then parked", "Done"),
+                ("Todo", "—", ""), ("Blocked", "—", "Blocked"), ("Review", "—", "Review"),
+                ("Failed", "—", "Failed"), ("Parked (27 Dec)", "—", "Parked"), ("Waiting", "—", "Waiting")):
+            with self.subTest(status=status, evidence=evidence):
+                row = f"| J1 | Job | me | {status} | src | Pass | {evidence} | Next |\n"
+                self.assertEqual(mindmap.render(self._board(row))[1]["jobs"][0]["chip"][0], label)
 
 
 class GuardTests(unittest.TestCase):
