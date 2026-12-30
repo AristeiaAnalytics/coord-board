@@ -207,7 +207,40 @@ def launchd(path, apply, uninstall, no_load):
     return 0
 
 
-def run_doctor(harness, target, plist_path=None):
+def check_codex_trust(hooks_path, config_path=None):
+    """Return list of untrusted or disabled coord-board hook keys in ~/.codex/config.toml."""
+    import tomllib
+
+    cfg = config_path or (Path.home() / ".codex" / "config.toml")
+    if not hooks_path.exists():
+        return []
+    hooks_data = json.loads(hooks_path.read_text(encoding="utf-8")).get("hooks", {})
+    if not cfg.exists():
+        state = {}
+    else:
+        state = (tomllib.loads(cfg.read_text(encoding="utf-8")).get("hooks") or {}).get("state") or {}
+    event_map = {
+        "UserPromptSubmit": "user_prompt_submit",
+        "PreToolUse": "pre_tool_use",
+        "PostToolUse": "post_tool_use",
+        "Stop": "stop",
+    }
+    issues = []
+    for ev, groups in hooks_data.items():
+        snake = event_map.get(ev, ev.lower())
+        for gi, group in enumerate(groups if isinstance(groups, list) else []):
+            for hi, entry in enumerate(group.get("hooks", []) if isinstance(group, dict) else []):
+                if coord_command(entry):
+                    key = f"{hooks_path}:{snake}:{gi}:{hi}"
+                    st = state.get(key)
+                    if not isinstance(st, dict) or not st.get("trusted_hash"):
+                        issues.append(f"untrusted: {ev}[{gi}][{hi}]")
+                    elif st.get("enabled") is False:
+                        issues.append(f"disabled: {ev}[{gi}][{hi}]")
+    return issues
+
+
+def run_doctor(harness, target, plist_path=None, codex_config=None):
     print(f"coord-board doctor ({harness})")
     print(f"  repo root:   {ROOT}")
     print(f"  python:      {os.sys.version.split()[0]}")
@@ -245,9 +278,15 @@ def run_doctor(harness, target, plist_path=None):
     print(f"  hooks file:  {target}")
     print(f"  guard hook:  {'present' if has_guard else 'MISSING'}")
     print(f"  snap hook:   {'present' if has_snap else 'MISSING'}")
+    codex_issues = []
     if harness == "codex":
-        print("  codex note:  confirm [hooks.state] trusted_hash entries in ~/.codex/config.toml.")
-    return 0 if (has_guard and has_snap) else 1
+        codex_issues = check_codex_trust(target, config_path=codex_config)
+        if codex_issues:
+            print(f"  codex trust: MISSING ({', '.join(codex_issues)})")
+            print("  codex note:  approve these hook entries in Codex so [hooks.state] trusted_hash is recorded.")
+        else:
+            print("  codex trust: ok")
+    return 0 if (has_guard and has_snap and not codex_issues) else 1
 
 
 def backup_file(path):

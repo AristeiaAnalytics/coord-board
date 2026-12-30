@@ -36,6 +36,9 @@ UNLOCK_LOG = os.path.join(STATE_DIR, "unlocks.log")
 DEFAULT_UNLOCK_SECONDS = 30 * 60
 WAKE_WARN = 12
 WAKE_STOP = 15
+TOKEN_WARN = 110_000
+TOKEN_STOP = 140_000
+TRANSCRIPT_TAIL_BYTES = 512 * 1024
 HARNESSES = ("claude", "codex", "antigravity", "gemini")
 DEFAULT_DISPATCH_PATTERNS = ("delegate_task", "invoke_subagent", "task_create", "spawn_agent", "invoke_agent")
 
@@ -43,6 +46,24 @@ MESSAGE = (
     "Coordinator chat: do not do worker jobs here. Dispatch a worker, then read its receipt. "
     "For one tiny direct override, the owner can type: coord unlock 30m: <reason>"
 )
+ROTATE_MESSAGE = (
+    "Coordinator rotation limit reached ({reason}). Do not dispatch new workers here. "
+    "Let any active workers finish, record their receipts on BOARD.md, run snapshot.py --archive-done, "
+    "then launch a fresh replacement coordinator with t3_thread_launch (/coord <slug>)."
+)
+LEAD_NUDGE_MASTER = (
+    "Master coordinator check: this board lists multiple Lead boards/groups, and this thread has not "
+    "launched a Lead thread (t3_thread_launch). Route ongoing workstreams and ticket-level builds through "
+    "persistent Lead threads instead of dispatching disposable workers directly here; keep direct "
+    "delegate_task calls only for quick Stage 0 recon or a single-workstream job."
+)
+LEAD_NUDGE_STREAMS = (
+    "Lead-thread check: {n} direct worker dispatches from this coordinator with no Lead thread "
+    "(t3_thread_launch). If this has grown beyond Stage 0 recon or a single workstream, launch one "
+    "persistent Lead thread per workstream and route builds through those Leads."
+)
+MASTER_BOARD_HEADING = re.compile(r"^##\s+(?:Lead boards|Groups)\b", re.I | re.M)
+LEAD_LAUNCH_PATTERN = "t3_thread_launch"
 
 EDIT_TOOLS = {
     "Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "write_file", "edit_file",
@@ -97,24 +118,132 @@ def is_dispatch_tool(tool_name):
     return tool_name in ("Agent", "Task") or any(p.lower() in tool_name.lower() for p in patterns)
 
 
+def is_lead_launch_tool(tool_name, args=None):
+    if LEAD_LAUNCH_PATTERN in tool_name.lower():
+        return True
+    if "tool_call" in tool_name.lower() and isinstance(args, dict):
+        return LEAD_LAUNCH_PATTERN in str(args.get("name") or "").lower()
+    return False
+
+
+def is_master_board(board_path):
+    """True if board_path points to a master board with a Lead boards / Groups section."""
+    if not board_path:
+        return False
+    try:
+        text = Path(board_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return bool(MASTER_BOARD_HEADING.search(text))
+
+
+def latest_tokens(harness, transcript_path):
+    """Best-effort latest context token count from the tail of a session transcript."""
+    if not transcript_path or not isinstance(transcript_path, str):
+        return 0
+    try:
+        size = os.path.getsize(transcript_path)
+        if size <= 0:
+            return 0
+        with open(transcript_path, "rb") as fh:
+            if size > TRANSCRIPT_TAIL_BYTES:
+                fh.seek(-TRANSCRIPT_TAIL_BYTES, os.SEEK_END)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return 0
+    for line in reversed(tail.splitlines()):
+        if not line or line[0] != "{":
+            continue
+        if harness == "codex" and '"token_count"' not in line:
+            continue
+        if harness == "antigravity" and '"PLANNER_RESPONSE"' not in line:
+            continue
+        if harness == "claude" and '"usage"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if harness == "codex":
+            payload = obj.get("payload") or {}
+            if payload.get("type") == "token_count":
+                usage = (payload.get("info") or {}).get("last_token_usage") or {}
+                tok = int(usage.get("input_tokens") or 0)
+                if tok > 0:
+                    return tok
+        elif harness == "antigravity":
+            if obj.get("type") == "PLANNER_RESPONSE":
+                tok = int(obj.get("input_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
+                if tok > 0:
+                    return tok
+        elif harness == "claude":
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+            if usage:
+                tok = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                )
+                if tok > 0:
+                    return tok
+    return 0
+
+
+def rotation_check(sid, harness, d):
+    """Return ('block'|'warn'|'', message) for coordinator rotation limits on new dispatches."""
+    tp = d.get("transcript_path") or d.get("transcriptPath") or ""
+    tok = latest_tokens(harness, tp)
+    if tok >= TOKEN_STOP:
+        return "block", ROTATE_MESSAGE.format(reason=f"~{tok:,} tokens, cap {TOKEN_STOP:,}")
+    try:
+        wakes = int(read_state(sid, ".wakes") or 0)
+    except ValueError:
+        wakes = 0
+    if wakes >= WAKE_STOP:
+        return "block", ROTATE_MESSAGE.format(reason=f"wake {wakes}, cap {WAKE_STOP}")
+    if tok >= TOKEN_WARN:
+        return "warn", f"Snapshot/rotation soon (~{tok:,} tokens; new dispatches lock at {TOKEN_STOP:,})."
+    return "", ""
+
+
+def lead_nudge(sid, bound_board=None):
+    """Non-blocking reminder when a locked coordinator fans out direct workers without Leads."""
+    if read_state(sid, ".has_leads"):
+        return ""
+    try:
+        count = int(read_state(sid, ".dispatches") or 0)
+    except ValueError:
+        return ""
+    if is_master_board(bound_board):
+        return LEAD_NUDGE_MASTER if count >= 2 and count % 2 == 0 else ""
+    if count >= 3 and count % 3 == 0:
+        return LEAD_NUDGE_STREAMS.format(n=count)
+    return ""
+
+
 def record_turn(sid, call_id=None):
-    """Count dispatches independently of prompts. Serialise concurrent hook processes."""
+    """Count dispatches independently of prompts. Serialise concurrent hook processes.
+
+    Returns True when the dispatch count was incremented, False if skipped/deduplicated.
+    """
     lock = find_session_lock(sid)
     if not lock:
-        return
+        return False
     with lock.open(encoding="utf-8") as fh:
         if fcntl:
             fcntl.flock(fh, fcntl.LOCK_EX)
         if fh.read(128).strip() != "locked":
-            return
+            return False
         if call_id:
             key = hashlib.sha256(str(call_id).encode()).hexdigest()[:16]
             recent = read_state(sid, ".recent").split()
             if key in recent:
-                return
+                return False
             write_state(sid, " ".join([key, *recent[:6]]), ".recent")
         count = int(read_state(sid, ".dispatches") or 0)
         write_state(sid, str(count + 1), ".dispatches")
+        return True
 
 
 def ensure_private_dir(path):
@@ -503,8 +632,32 @@ def handle(harness, d, now=None):
         return None
     bound_board = read_state(sid, ".board") or None
     if not refused(tool, args, d.get("cwd"), bound_board=bound_board):
+        if is_lead_launch_tool(tool, args):
+            write_state(sid, "1", ".has_leads")
         if is_dispatch_tool(tool):
-            record_turn(sid, d.get("tool_use_id") or d.get("tool_call_id"))
+            rot_action, rot_msg = rotation_check(sid, harness, d)
+            if rot_action == "block":
+                if harness == "gemini":
+                    return {"decision": "deny", "reason": rot_msg}
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": rot_msg,
+                    }
+                }
+            notes = []
+            if rot_action == "warn" and rot_msg:
+                notes.append(rot_msg)
+            if record_turn(sid, d.get("tool_use_id") or d.get("tool_call_id")):
+                nudge = lead_nudge(sid, bound_board=bound_board)
+                if nudge:
+                    notes.append(nudge)
+            if notes:
+                note = "\n".join(notes)
+                if harness == "gemini":
+                    return {"decision": "allow", "reason": note}
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}}
         return None
     if harness == "gemini":
         return {"decision": "deny", "reason": MESSAGE}
@@ -569,8 +722,18 @@ def handle_antigravity(d, now=None):
     bound_board = read_state(sid, ".board") or None
     tool = str(call.get("name") or "")
     if not refused(tool, args, d.get("cwd") or workspaces[0], bound_board=bound_board):
+        if is_lead_launch_tool(tool, args):
+            write_state(sid, "1", ".has_leads")
         if is_dispatch_tool(tool):
-            record_turn(sid, call.get("id") or d.get("toolCallId"))
+            rot_action, rot_msg = rotation_check(sid, "antigravity", d)
+            if rot_action == "block":
+                return {"decision": "deny", "reason": rot_msg}
+            if rot_action == "warn" and rot_msg:
+                pending_message(sid, rot_msg)
+            if record_turn(sid, call.get("id") or d.get("toolCallId")):
+                note = lead_nudge(sid, bound_board=bound_board)
+                if note:
+                    pending_message(sid, note)
         return None
     return {"decision": "deny", "reason": MESSAGE}
 

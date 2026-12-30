@@ -9,7 +9,7 @@ description: "Stepped-down coordination with a Stage 0 Mind Map, Lead boards, cr
 
 The **owner** approves the Stage 0 Mind Map and answers real gates through the host's interactive input prompts.
 
-1. **Coordinator** owns the top thread, master `BOARD.md` and `MINDMAP.html`. Keep context lean and route work. For two or more distinct workstreams, launch one persistent **Lead** thread per workstream with `t3_thread_launch` (or the host equivalent). Route ticket-level builds and extended design Q&A to the Lead. For a single workstream the Coordinator can dispatch directly.
+1. **Coordinator** owns the top thread, master `BOARD.md` and `MINDMAP.html`. Keep context lean and route work. For two or more distinct workstreams, launch one persistent **Lead** thread per workstream with `t3_thread_launch` (or the host equivalent). Route ticket-level builds and extended design Q&A to the Lead. Direct `delegate_task` calls are only for Stage 0 recon or a single workstream; once recon turns into 2+ workstreams (even after a mid-thread model switch), step up to Lead threads first.
 2. **Lead** owns a workstream end to end and is the sole writer of its `boards/<slug>/BOARD.md`. Dispatch disposable Workers and independent Verifiers, run fix loops within the approved scope, rotate at about 140k tokens, and send the Coordinator short milestone summaries with status, evidence and next action.
 3. **Worker** builds or fixes one job. **Verifier** independently checks its finish test. Use disposable cross-provider `delegate_task` jobs in isolated worktrees, with logs on disk and receipts of at most 10 lines.
 
@@ -76,6 +76,7 @@ Before dispatching any job, confirm the board row has:
 - a concrete **finish test** written *before* dispatch
 - disjoint **paths or git worktree** so parallel workers never edit the same files
 - a named **model / provider** (recorded with the **owner thread** once launched)
+- **Lead check (master boards / 2+ workstreams):** if this belongs to one of 2+ distinct workstreams, dispatch it through a persistent Lead thread (`t3_thread_launch` / `t3_thread_send`), not a direct `delegate_task` from the Coordinator.
 
 Tell every Worker and Verifier to write bulky logs, diffs and test dumps to disk (e.g. `receipts/<ID>.log`) and return **10 lines max**:
 

@@ -975,7 +975,10 @@ Handoff stays fresh.
                     self.assertEqual(result, {})
                     result = guard.handle(harness, {"conversationId": sid, "hookEventName": "PreInvocation"})
                 if n < 7:
-                    self.assertIsNone(result)
+                    if harness == "antigravity" and (n + 1) % 3 == 0:
+                        self.assertIn(f"Lead-thread check: {n + 1}", json.dumps(result))
+                    else:
+                        self.assertIsNone(result)
             self.assertIn("Context check: 8 dispatches", json.dumps(result))
             self.assertIn("fresh /coord chat", json.dumps(result))
             self.assertFalse(Path(str(lock) + ".wakes").exists())
@@ -1321,8 +1324,8 @@ class InstallTests(unittest.TestCase):
             board.parent.mkdir(parents=True)
             board.touch()
 
-            def run(*args):
-                return run_script("bin/install.py", "--no-load", "--plist-path", path, *args, env=env)
+            def run(*args, check=True):
+                return run_script("bin/install.py", "--no-load", "--plist-path", path, *args, env=env, check=check)
 
             self.assertIn("WatchPaths", run("--install-launchd").stdout)
             self.assertFalse(path.exists())
@@ -1334,12 +1337,14 @@ class InstallTests(unittest.TestCase):
             self.assertIn(str(board), config["WatchPaths"])
             for name in install.TARGETS:
                 run("--harness", name, "--apply")
-            self.assertIn("launchd:     present", run("--doctor").stdout)
+            doc_present = run("--doctor", check=False)
+            self.assertIn("launchd:     present", doc_present.stdout)
+            self.assertIn("codex trust: MISSING", doc_present.stdout)
             run("--uninstall-launchd")
             self.assertTrue(path.exists())
             run("--uninstall-launchd", "--apply")
             self.assertFalse(path.exists())
-            self.assertIn("launchd:     missing", run("--doctor").stdout)
+            self.assertIn("launchd:     missing", run("--doctor", check=False).stdout)
 
     def test_merge_hooks_is_idempotent(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1457,6 +1462,121 @@ Done.
             items = boards_mod.list_boards(self.boards_dir)
             matches = boards_mod.match_by_cwd(wt, items)
             self.assertEqual([m["slug"] for m in matches], ["wt-board"])
+
+
+class LeadNudgeTests(unittest.TestCase):
+    def _run_guard(self, harness, payload, state_dir):
+        env = {**os.environ, "COORD_GUARD_DIR": str(state_dir)}
+        return run_script("hooks/coord_guard.py", harness, payload=payload, env=env)
+
+    def test_master_board_nudges_at_2_dispatches_and_stops_after_lead_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "guard"
+            board = Path(td) / "BOARD.md"
+            board.write_text("# Master\n\n## Groups\n\n| Group |\n|---|\n| a |\n", encoding="utf-8")
+            sd.mkdir()
+            guard = load_module("coord_guard_t", ROOT / "hooks" / "coord_guard.py")
+            lock = Path(guard.state_path("s1", state_dir=str(sd)))
+            lock.write_text("locked", encoding="utf-8")
+            Path(str(lock) + ".board").write_text(str(board), encoding="utf-8")
+
+            p1 = {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "mcp__t3__delegate_task", "tool_use_id": "c1", "tool_input": {}}
+            p2 = {**p1, "tool_use_id": "c2"}
+            self.assertEqual(self._run_guard("claude", p1, sd).stdout.strip(), "")
+            out2 = json.loads(self._run_guard("claude", p2, sd).stdout)
+            self.assertIn("Master coordinator check", out2["hookSpecificOutput"]["additionalContext"])
+
+            # Launching a Lead via tool_call wrapper suppresses future nudges.
+            launch = {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "mcp_t3-code_tool_call", "tool_input": {"name": "t3_thread_launch"}}
+            self._run_guard("claude", launch, sd)
+            p3 = {**p1, "tool_use_id": "c3"}
+            p4 = {**p1, "tool_use_id": "c4"}
+            self.assertEqual(self._run_guard("claude", p3, sd).stdout.strip(), "")
+            self.assertEqual(self._run_guard("claude", p4, sd).stdout.strip(), "")
+
+    def test_non_master_board_nudges_at_3_dispatches_and_queues_for_antigravity(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "guard"
+            sd.mkdir()
+            guard = load_module("coord_guard_ag", ROOT / "hooks" / "coord_guard.py")
+            lock = Path(guard.state_path("ag1", state_dir=str(sd)))
+            lock.write_text("locked", encoding="utf-8")
+
+            for i in (1, 2, 3):
+                pre = {"conversationId": "ag1", "rootConversationId": "ag1", "hookEventName": "PreToolUse", "toolCall": {"name": "delegate_task", "id": f"id{i}"}}
+                res = json.loads(self._run_guard("antigravity", pre, sd).stdout)
+                self.assertEqual(res["decision"], "allow")
+
+            inv = {"conversationId": "ag1", "rootConversationId": "ag1", "hookEventName": "PreInvocation"}
+            msg = json.loads(self._run_guard("antigravity", inv, sd).stdout)
+            self.assertIn("Lead-thread check: 3 direct worker dispatches", msg["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+
+class RotationGateTests(unittest.TestCase):
+    def _run_guard(self, harness, payload, state_dir):
+        env = {**os.environ, "COORD_GUARD_DIR": str(state_dir)}
+        return run_script("hooks/coord_guard.py", harness, payload=payload, env=env)
+
+    def test_codex_warns_at_110k_and_blocks_dispatch_at_140k_but_allows_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "guard"
+            sd.mkdir()
+            guard = load_module("coord_guard_rot", ROOT / "hooks" / "coord_guard.py")
+            lock = Path(guard.state_path("cx1", state_dir=str(sd)))
+            lock.write_text("locked", encoding="utf-8")
+            tp = Path(td) / "codex.jsonl"
+            tp.write_text(json.dumps({"payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 115000}}}}) + "\n", encoding="utf-8")
+
+            disp = {"session_id": "cx1", "hook_event_name": "PreToolUse", "tool_name": "mcp__t3__delegate_task", "tool_use_id": "r1", "transcript_path": str(tp), "tool_input": {}}
+            warn_out = json.loads(self._run_guard("codex", disp, sd).stdout)
+            self.assertIn("115,000 tokens", warn_out["hookSpecificOutput"]["additionalContext"])
+
+            tp.write_text(json.dumps({"payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 145000}}}}) + "\n", encoding="utf-8")
+            disp2 = {**disp, "tool_use_id": "r2"}
+            deny_out = json.loads(self._run_guard("codex", disp2, sd).stdout)
+            self.assertEqual(deny_out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("145,000 tokens", deny_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # Launching a replacement coordinator thread stays allowed.
+            launch = {"session_id": "cx1", "hook_event_name": "PreToolUse", "tool_name": "mcp_t3-code_tool_call", "transcript_path": str(tp), "tool_input": {"name": "t3_thread_launch"}}
+            self.assertEqual(self._run_guard("codex", launch, sd).stdout.strip(), "")
+
+    def test_wake_stop_blocks_new_dispatch_without_transcript(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "guard"
+            sd.mkdir()
+            guard = load_module("coord_guard_wstop", ROOT / "hooks" / "coord_guard.py")
+            lock = Path(guard.state_path("cl1", state_dir=str(sd)))
+            lock.write_text("locked", encoding="utf-8")
+            Path(str(lock) + ".wakes").write_text("15", encoding="utf-8")
+
+            disp = {"session_id": "cl1", "hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "w1", "tool_input": {}}
+            out = json.loads(self._run_guard("claude", disp, sd).stdout)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("wake 15", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_check_codex_trust_flags_untrusted_and_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            hooks_file = Path(td) / "hooks.json"
+            cfg_file = Path(td) / "config.toml"
+            hooks_data = {"hooks": {
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 /repo/hooks/coord_guard.py codex"}]}],
+                "PreToolUse": [{"hooks": [{"type": "command", "command": "python3 /repo/hooks/coord_guard.py codex"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "python3 /repo/hooks/auto_snapshot.py codex"}]}],
+            }}
+            hooks_file.write_text(json.dumps(hooks_data), encoding="utf-8")
+            cfg_file.write_text(
+                f'[hooks.state."{hooks_file}:user_prompt_submit:0:0"]\n'
+                'trusted_hash = "sha256:abc"\nenabled = false\n'
+                f'[hooks.state."{hooks_file}:stop:0:0"]\n'
+                'trusted_hash = "sha256:def"\n',
+                encoding="utf-8",
+            )
+            install = load_module("install_trust", ROOT / "bin" / "install.py")
+            issues = install.check_codex_trust(hooks_file, config_path=cfg_file)
+            self.assertIn("disabled: UserPromptSubmit[0][0]", issues)
+            self.assertIn("untrusted: PreToolUse[0][0]", issues)
+            self.assertFalse(any("Stop[0][0]" in i for i in issues))
 
 
 if __name__ == "__main__":
