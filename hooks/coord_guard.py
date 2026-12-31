@@ -47,9 +47,10 @@ MESSAGE = (
     "For one tiny direct override, the owner can type: coord unlock 30m: <reason>"
 )
 ROTATE_MESSAGE = (
-    "Coordinator rotation limit reached ({reason}). Do not dispatch new workers here. "
-    "Let any active workers finish, record their receipts on BOARD.md, run snapshot.py --archive-done, "
-    "then launch a fresh replacement coordinator with t3_thread_launch (/coord <slug>)."
+    "Coordinator rotation limit reached ({reason}). This thread is hard-locked for rotation: "
+    "only BOARD.md/record edits, snapshot.py/mindmap.py, and t3_thread_launch are allowed. "
+    "Update BOARD.md, run snapshot.py --archive-done, and launch a fresh replacement coordinator "
+    "with t3_thread_launch (/coord <slug>) now."
 )
 LEAD_NUDGE_MASTER = (
     "Master coordinator check: this board lists multiple Lead boards/groups, and this thread has not "
@@ -190,9 +191,42 @@ def latest_tokens(harness, transcript_path):
     return 0
 
 
+def is_rotation_tool(tool, args, cwd, bound_board=None):
+    """True when a tool is allowed while hard-locked for rotation (board update, snapshot, launch)."""
+    tl = tool.lower()
+    if any(p in tl for p in ("t3_thread_launch", "t3_thread_send", "t3_thread_list", "tool_search")):
+        return True
+    if "tool_call" in tl and isinstance(args, dict):
+        inner = str(args.get("name") or "").lower()
+        return inner in ("t3_thread_launch", "t3_thread_send", "t3_thread_list")
+    if tool in EDIT_TOOLS:
+        return edit_allowed(tool, args, cwd, bound_board=bound_board)
+    if tool in SHELL_TOOLS:
+        cmd = args.get("command") or args.get("CommandLine") or ""
+        cmd = " ".join(map(shlex.quote, map(str, cmd))) if isinstance(cmd, list) else str(cmd)
+        if denied_command(cmd, args.get("Cwd") or args.get("workdir") or cwd):
+            return False
+        return bool(re.search(r"\b(snapshot|mindmap)\.py\b", cmd))
+    return False
+
+
+def _note_missing_transcript(sid, harness):
+    """Log once per locked session when a harness omits transcript_path."""
+    if not sid or read_state(sid, ".missing_tp"):
+        return
+    write_state(sid, "1", ".missing_tp")
+    append_private_file(
+        ERROR_LOG,
+        f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} [{harness}] "
+        f"missing transcript_path for locked session {sid}; falling back to wake cap ({WAKE_STOP}) only.\n",
+    )
+
+
 def rotation_check(sid, harness, d):
-    """Return ('block'|'warn'|'', message) for coordinator rotation limits on new dispatches."""
+    """Return ('block'|'warn'|'', message) for coordinator rotation limits."""
     tp = d.get("transcript_path") or d.get("transcriptPath") or ""
+    if not tp:
+        _note_missing_transcript(sid, harness)
     tok = latest_tokens(harness, tp)
     if tok >= TOKEN_STOP:
         return "block", ROTATE_MESSAGE.format(reason=f"~{tok:,} tokens, cap {TOKEN_STOP:,}")
@@ -203,7 +237,7 @@ def rotation_check(sid, harness, d):
     if wakes >= WAKE_STOP:
         return "block", ROTATE_MESSAGE.format(reason=f"wake {wakes}, cap {WAKE_STOP}")
     if tok >= TOKEN_WARN:
-        return "warn", f"Snapshot/rotation soon (~{tok:,} tokens; new dispatches lock at {TOKEN_STOP:,})."
+        return "warn", f"Snapshot/rotation soon (~{tok:,} tokens; hard-locks for rotation at {TOKEN_STOP:,})."
     return "", ""
 
 
@@ -611,9 +645,14 @@ def handle(harness, d, now=None):
     tool = str(d.get("tool_name") or "")
     args = d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {}
     if event in ("UserPromptSubmit", "BeforeAgent"):
-        _, note = on_prompt(sid, d.get("prompt"), now=now)
-        if note:
-            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}
+        status, note = on_prompt(sid, d.get("prompt"), now=now)
+        notes = [note] if note else []
+        if status == "locked":
+            rot_action, rot_msg = rotation_check(sid, harness, d)
+            if rot_msg and rot_msg not in notes:
+                notes.append(rot_msg)
+        if notes:
+            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n".join(notes)}}
         return None
     if harness == "gemini" and tool == "invoke_agent":
         if effective_mode(sid, now=now):
@@ -631,21 +670,22 @@ def handle(harness, d, now=None):
     if effective_mode(sid, now=now) != "locked" or (harness == "gemini" and int(read_state(sid, ".agents") or 0) > 0):
         return None
     bound_board = read_state(sid, ".board") or None
-    if not refused(tool, args, d.get("cwd"), bound_board=bound_board):
+    cwd = d.get("cwd")
+    rot_action, rot_msg = rotation_check(sid, harness, d)
+    if rot_action == "block" and not is_rotation_tool(tool, args, cwd, bound_board=bound_board):
+        if harness == "gemini":
+            return {"decision": "deny", "reason": rot_msg}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": rot_msg,
+            }
+        }
+    if not refused(tool, args, cwd, bound_board=bound_board):
         if is_lead_launch_tool(tool, args):
             write_state(sid, "1", ".has_leads")
         if is_dispatch_tool(tool):
-            rot_action, rot_msg = rotation_check(sid, harness, d)
-            if rot_action == "block":
-                if harness == "gemini":
-                    return {"decision": "deny", "reason": rot_msg}
-                return {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": rot_msg,
-                    }
-                }
             notes = []
             if rot_action == "warn" and rot_msg:
                 notes.append(rot_msg)
@@ -713,21 +753,29 @@ def handle_antigravity(d, now=None):
             on_prompt(sid, last_input, now=now)
     call = d.get("toolCall")
     if antigravity_event(d) == "PreInvocation":
+        parts = []
         message = pending_message(sid)
-        return antigravity_injection(message) if message else None
+        if message:
+            parts.append(message)
+        if effective_mode(sid, now=now) == "locked":
+            _, rot_msg = rotation_check(sid, "antigravity", d)
+            if rot_msg and rot_msg not in parts:
+                parts.append(rot_msg)
+        return antigravity_injection("\n".join(parts)) if parts else None
     if not isinstance(call, dict) or effective_mode(sid, now=now) != "locked":
         return None
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     workspaces = d.get("workspacePaths") or [None]
+    cwd = d.get("cwd") or workspaces[0]
     bound_board = read_state(sid, ".board") or None
     tool = str(call.get("name") or "")
-    if not refused(tool, args, d.get("cwd") or workspaces[0], bound_board=bound_board):
+    rot_action, rot_msg = rotation_check(sid, "antigravity", d)
+    if rot_action == "block" and not is_rotation_tool(tool, args, cwd, bound_board=bound_board):
+        return {"decision": "deny", "reason": rot_msg}
+    if not refused(tool, args, cwd, bound_board=bound_board):
         if is_lead_launch_tool(tool, args):
             write_state(sid, "1", ".has_leads")
         if is_dispatch_tool(tool):
-            rot_action, rot_msg = rotation_check(sid, "antigravity", d)
-            if rot_action == "block":
-                return {"decision": "deny", "reason": rot_msg}
             if rot_action == "warn" and rot_msg:
                 pending_message(sid, rot_msg)
             if record_turn(sid, call.get("id") or d.get("toolCallId")):

@@ -1541,6 +1541,36 @@ class RotationGateTests(unittest.TestCase):
             launch = {"session_id": "cx1", "hook_event_name": "PreToolUse", "tool_name": "mcp_t3-code_tool_call", "transcript_path": str(tp), "tool_input": {"name": "t3_thread_launch"}}
             self.assertEqual(self._run_guard("codex", launch, sd).stdout.strip(), "")
 
+            # Hard-lock blocks arbitrary shell commands and non-record edits at 140k.
+            shell = {"session_id": "cx1", "hook_event_name": "PreToolUse", "tool_name": "Bash", "transcript_path": str(tp), "tool_input": {"command": "ls"}}
+            shell_out = json.loads(self._run_guard("codex", shell, sd).stdout)
+            self.assertEqual(shell_out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("hard-locked for rotation", shell_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # Snapshot and BOARD.md edits remain allowed to complete rotation cleanly.
+            snap = {"session_id": "cx1", "hook_event_name": "PreToolUse", "tool_name": "Bash", "transcript_path": str(tp), "tool_input": {"command": "python3 bin/snapshot.py --archive-done"}}
+            self.assertEqual(self._run_guard("codex", snap, sd).stdout.strip(), "")
+            board_edit = {"session_id": "cx1", "hook_event_name": "PreToolUse", "tool_name": "Write", "cwd": td, "transcript_path": str(tp), "tool_input": {"file_path": str(Path(td) / "BOARD.md")}}
+            self.assertEqual(self._run_guard("codex", board_edit, sd).stdout.strip(), "")
+
+            # UserPromptSubmit also surfaces the rotation notice at 140k.
+            prompt_ev = {"session_id": "cx1", "hook_event_name": "UserPromptSubmit", "prompt": "status?", "transcript_path": str(tp)}
+            prompt_out = json.loads(self._run_guard("codex", prompt_ev, sd).stdout)
+            self.assertIn("hard-locked for rotation", prompt_out["hookSpecificOutput"]["additionalContext"])
+
+    def test_missing_transcript_logs_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "guard"
+            sd.mkdir()
+            guard = load_module("coord_guard_mtp", ROOT / "hooks" / "coord_guard.py")
+            lock = Path(guard.state_path("cl_tp", state_dir=str(sd)))
+            lock.write_text("locked", encoding="utf-8")
+            ev = {"session_id": "cl_tp", "hook_event_name": "UserPromptSubmit", "prompt": "check"}
+            self._run_guard("claude", ev, sd)
+            self._run_guard("claude", ev, sd)
+            log_text = (sd / "guard_errors.log").read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("missing transcript_path"), 1)
+
     def test_wake_stop_blocks_new_dispatch_without_transcript(self):
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td) / "guard"

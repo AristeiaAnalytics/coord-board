@@ -38,12 +38,16 @@ GROUPS = ("coord-guard", "coord-snapshot")
 
 def build_entries(harness):
     def command(script, fallback="{}"):
-        cmd = shlex.join([sys.executable, "-B", str(script), harness])
-        if harness == "antigravity":
-            shell = f"if [ -f {shlex.quote(str(script))} ]; then {cmd}; else echo '{fallback}'; fi; exit 0"
-            cmd = shlex.join(["/bin/sh", "-c", shell])
+        if os.name == "nt":
+            script_posix = str(script).replace("\\", "/")
+            cmd = f'python "{script_posix}" {harness}'
         else:
-            cmd = f'[ -f {shlex.quote(str(script))} ] && {cmd}; exit 0'
+            cmd = shlex.join([sys.executable, "-B", str(script), harness])
+            if harness == "antigravity":
+                shell = f"if [ -f {shlex.quote(str(script))} ]; then {cmd}; else echo '{fallback}'; fi; exit 0"
+                cmd = shlex.join(["/bin/sh", "-c", shell])
+            else:
+                cmd = f'[ -f {shlex.quote(str(script))} ] && {cmd}; exit 0'
         return {"type": "command", "command": cmd, "timeout": 10000 if harness == "gemini" else 10}
 
     guard, snap = command(GUARD), command(AUTO_SNAP)
@@ -270,7 +274,9 @@ def run_doctor(harness, target, plist_path=None, codex_config=None):
         for event, entries in events.items():
             script = GUARD if GUARD.name in json.dumps(entries) else AUTO_SNAP
             bucket = data.get(key, {}).get(event, [])
-            if str(script) not in json.dumps(bucket):
+            bucket_norm = json.dumps(bucket).replace("\\\\", "/").replace("\\", "/")
+            script_norm = str(script).replace("\\", "/")
+            if script_norm not in bucket_norm:
                 missing.append((event, script))
                 print(f"  MISSING or outdated: {event} ({script.name})")
     has_guard = all(script != GUARD for _, script in missing)
