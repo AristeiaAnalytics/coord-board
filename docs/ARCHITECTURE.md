@@ -6,7 +6,7 @@
 2. **Generated views.** `bin/snapshot.py` and `hooks/auto_snapshot.py` regenerate `HANDOFF.md` per board and `ROLLUP.md` per master board. The Coordinator runs `bin/mindmap.py` to refresh the master `MINDMAP.html` at Lead milestones and at handoff or rotation.
 3. **Mechanical freshness over prompt discipline.** On `PostToolUse` and `Stop`, `auto_snapshot.py` compares the SHA-256 content hash of `BOARD.md` with the source hash stored in `HANDOFF.md`, and regenerates only when they differ or the handoff is missing. No timers, no polling, no LLM calls. Non-`/coord` chats exit immediately (~1 ms) because they have no guard lock file.
 4. **Dispatch-staleness check.** On `PostToolUse` of a dispatch tool (`delegate_task`, `invoke_subagent`, `task_create`), `auto_snapshot.py` records `<session>.last_dispatch`. On `Stop`, it compares that time with the bound board's modification time, or with the newest `BOARD.md` across all boards if the session has no bound board. If the dispatch is newer, it emits a 1-line reminder to update `BOARD.md`.
-5. **Threshold tips fire once per step.** The dispatch tip fires at 8, 12, 16... dispatches, and the archive tip when `Done` rows first pass 8, 12, 16.... The last step shown is kept per session in `<session>.nudged_dispatch` and, per board, in `<session>.nudged_done`, so later tool calls stay quiet. Archiving lowers the remembered step, so a board that fills up again is flagged again.
+5. **Archive tips fire once per step.** The tip fires when `Done` rows first pass 8, 12, 16.... The last step shown is kept per session and board in `<session>.nudged_done`, so later tool calls stay quiet. Archiving lowers the remembered step, so a board that fills up again is flagged again.
 6. **Strict jobs schema.** `## Jobs` keeps its heading and 8 columns. `snapshot.py --check` warns on drift, so a renamed section or dropped column does not go unnoticed.
 
 ## Coordination flow (v0.3)
@@ -19,7 +19,7 @@ Stage 0 Plan Gate -> one owner approval -> wave -> cross-provider verify -> arch
 - **Three tiers.** For two or more distinct workstreams, the Coordinator launches one Lead per workstream with `t3_thread_launch`. Leads own their workstream and fix loops and report milestones to the Coordinator. Workers and independent Verifiers are disposable `delegate_task` jobs with isolated worktrees, logs on disk and receipts of at most 10 lines. Use different provider families for the Worker and Verifier whenever possible.
 - **Mind map generator.** `python3 -B bin/mindmap.py --board <board> --rollup` uses the shared board parser and produces self-contained HTML with no LLM or network calls. The map reports malformed rows and unavailable Lead boards on their nodes and on stderr. Board text reaches the page as escaped JSON and is displayed through text nodes.
 - **Wave Break.** On Codex and other Stop-hook harnesses, end the turn after dispatching a wave or recording its receipts so snapshot and handoff hooks run between waves.
-- **Wave rotation.** At about 140k tokens or 8-12 dispatches, the Coordinator and each Lead drain their own active wave and run `snapshot.py --archive-done`. A fresh `/coord <slug>` thread resumes from `BOARD.md` and `HANDOFF.md`.
+- **Wave rotation.** At about 140k context tokens (never on wake or dispatch counts), the Coordinator and each Lead drain their own active wave and run `snapshot.py --archive-done`. A fresh `/coord <slug>` thread resumes from `BOARD.md` and `HANDOFF.md`.
 
 These are procedural rules in `SKILL.md`. The hooks enforce role separation and snapshot freshness, not plan approval or model choice.
 
@@ -61,7 +61,7 @@ If a locked session hits an unexpected internal exception, `coord_guard.py` logs
 
 ## Known limits
 
-- Wake counts (12/15) count **prompt submissions**, not exact token or context-window usage. The 140k-token drain point is the coordinator's own estimate unless the host reports usage.
+- Rotation limits use the transcript's latest context token count (warn 110k, lock 140k). If the host gives no readable transcript, no limit is enforced. Old `.wakes` and `.nudged_dispatch` files are ignored, not deleted.
 - `Done` evidence validation is **completeness lint** (checks for a revision/artifact ref and review marker), not cryptographic proof of independent verification.
 - Single-writer ownership per `BOARD.md` is procedural; avoid binding two live coordinator chats to the same board at once.
 - `coord-board` does not enforce hard financial budgets or distributed locks across multiple machines. Use it for supervised, single-machine orchestration.

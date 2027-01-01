@@ -13,9 +13,9 @@ What it does:
   3. Scans `<boards_dir>/*/BOARD.md`. Only for boards where the source hash changed
      (or `HANDOFF.md` is missing), runs `snapshot.py` atomically and collects
      any validation warnings.
-  4. Reminds the coordinator about stale boards, long dispatch runs and archived work.
-     Each threshold tip fires once per step (8, 12, 16... dispatches; more than 8, 12,
-     16... Done rows on a board), remembered in `.nudged_dispatch` / `.nudged_done`.
+  4. Reminds the coordinator about stale boards and archived work.
+     The Done-row tip fires once per step (more than 8, 12, 16... Done rows on a board),
+     remembered in `.nudged_done`. Dispatch counts never trigger a tip.
 
 Never blocks a tool call; always exits 0 in hook mode.
 """
@@ -88,20 +88,13 @@ def nudge_step(count):
     return count - (count - NUDGE_START) % NUDGE_EVERY if count >= NUDGE_START else 0
 
 
-def due_tip(dispatches, done_counts, dispatch_file, done_file):
-    """Return at most one threshold tip, and only when a count reaches a new step.
+def due_tip(done_counts, done_file):
+    """Return at most one archive tip, and only when a Done count reaches a new step.
 
     A count that falls (e.g. after archiving) lowers the remembered step, so climbing
     back over a threshold nudges again.
     """
-    step, seen = nudge_step(dispatches), int(read_ts(dispatch_file))
-    if step != seen:
-        write_private(dispatch_file, str(step))
-    tip = ""  # A dispatch tip wins the slot, but Done decreases below must still be saved.
-    if step > seen:
-        tip = (f"Context check: {dispatches} dispatches in this coord chat; drain active wave, "
-               "run snapshot.py --archive-done, and rotate to a fresh /coord chat")
-
+    tip = ""
     try:
         saved = json.loads(done_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -337,8 +330,7 @@ def handle_hook(harness, payload, now=None):
     dispatch_stale = event in ("Stop", "AfterAgent") and dispatch_ts > newest_mtime > 0
 
     msg = build_messages(updated, warnings, dispatch_stale)
-    dispatches = int(read_ts(sidecar(".dispatches")))
-    tip = due_tip(dispatches, done_counts, sidecar(".nudged_dispatch"), sidecar(".nudged_done"))
+    tip = due_tip(done_counts, sidecar(".nudged_done"))
     msg = " | ".join(filter(None, [msg, tip]))
     if harness == "antigravity":
         if msg:

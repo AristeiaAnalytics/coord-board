@@ -11,12 +11,15 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import snapshot  # noqa: E402
+
+PICKER_LINE_RE = re.compile(r"^- \*\*Picker boards:\*\*[ \t]*(.*)$", re.MULTILINE)
 
 
 def boards_dir():
@@ -35,11 +38,13 @@ def load_board_info(board_path):
         if job["status"] in counts:
             counts[job["status"]] += 1
     repos = [str(Path(r).resolve()) for r in snapshot.parse_repos_from_board(text)]
+    picker = PICKER_LINE_RE.search(text)
     return {
         "slug": board_path.parent.name,
         "board": str(board_path),
         "handoff": str(board_path.parent / "HANDOFF.md"),
         "repos": repos,
+        "picker": [s.strip().strip("`").lower() for s in picker.group(1).split(",") if s.strip()] if picker else [],
         "counts": counts,
     }
 
@@ -77,7 +82,10 @@ def match_by_cwd(cwd, boards):
             if target_common is not None and git_common_dir(rpath) == target_common:
                 matches.append(b)
                 break
-    return matches
+    # A "Picker boards" header on any matching board narrows the whole project,
+    # nested repos included.
+    allowed = {slug for b in matches for slug in b["picker"]}
+    return [b for b in matches if b["slug"].lower() in allowed] or matches
 
 
 def match_by_name(name, boards):

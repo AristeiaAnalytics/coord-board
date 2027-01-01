@@ -9,7 +9,7 @@
 - **Model routing:** Cheap = checks, Mid = builds/fixes, Strong = hard bugs/architecture; verifier from a different provider family than the builder
 - **Updated:** <YYYY-MM-DD HH:MM TZ>
 - **Desks:** 0/3
-- **Checkpoint:** 0/10 dispatches; next check after 10 dispatches or 2h
+- **Checkpoint:** next status check after 2h
 
 ## Goal
 

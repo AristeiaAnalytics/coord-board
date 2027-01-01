@@ -125,7 +125,7 @@ Keep retry judgement simple:
 
 Always name which exact limit fired:
 - **`DESK_FULL`**: concurrent worker slots are full (typically 3-4). Wait for one worker to finish. Do not spin up a new folder.
-- **`CHECKPOINT`**: supervised check-in reached (10 dispatches or 2 hours). Share a brief status (Done / Review / Doing / Blocked). Inside the Authorised Envelope, carry on or rotate (section 10); otherwise ask whether to keep going, adjust, or pause.
+- **`CHECKPOINT`**: supervised check-in reached (2 hours). It is a status check, never a rotation trigger. Share a brief status (Done / Review / Doing / Blocked). Inside the Authorised Envelope, carry on; otherwise ask whether to keep going, adjust, or pause.
 - **`QUOTA`**: real provider/subscription limit hit. Report which account/model hit it and when it resets, or use an approved fallback.
 - **`UNATTENDED_CAP`**: hard launch/time cap for explicitly unattended overnight runs only. Stop cleanly and write `HANDOFF.md`.
 
@@ -134,8 +134,8 @@ Always name which exact limit fired:
 **Wave Break for Codex and other Stop-hook harnesses.** End the turn cleanly after dispatching a wave or recording its receipts so `Stop` hooks can run auto-snapshot and auto-handoff between waves. Resume on the next completion or wake. Never chain hour-long waits across waves. Codex requires `trusted_hash` approval under `[hooks.state]` in `~/.codex/config.toml` for each hook entry before it executes.
 
 1. **Keep context lean.** Use at most 10 lines per receipt, keep raw logs on disk and avoid polling loops.
-2. **Wake 12 nudge:** run `bin/snapshot.py` before the next batch so real state lives on disk, not only in chat memory.
-3. **Coordinator and Lead rotation** at about 140k tokens, 8-12 dispatches, or wake 15, whichever comes first. A Lead handles its own rotation:
+2. **Snapshot between waves:** run `bin/snapshot.py` so real state lives on disk, not only in chat memory.
+3. **Coordinator and Lead rotation** is triggered by context size only: warning at about 110k tokens, rotation at about 140k. Wake and dispatch counts never trigger it. A Lead handles its own rotation:
    - Stop dispatching new jobs. Let the active wave finish and record its receipts on `BOARD.md`.
    - Archive older `Done` rows to `ARCHIVE.md` and refresh `HANDOFF.md` with `--archive-done` (section 12).
    - The Coordinator refreshes the master Mind Map. A Lead sends its milestone or handoff summary to the Coordinator.

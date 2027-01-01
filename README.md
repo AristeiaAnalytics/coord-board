@@ -17,7 +17,7 @@ Heavy SQLite ledgers and strict ceremony slow down supervised work and spawn thr
 `coord-board` keeps only the pieces that earn their keep:
 
 1. **Outside-git `BOARD.md`** (`~/.local/share/coord/boards/<slug>/BOARD.md`) — single-writer table of jobs, finish tests, owners, and evidence. Living outside git avoids merge conflicts across worktrees.
-2. **Role-drift guard (`hooks/coord_guard.py`)** — locks chats started with `/coord` so the coordinator dispatches instead of slipping into product edits. Supports expiring overrides (`coord hands-on 30m: <reason>`, alias `coord unlock 30m: <reason>`), immediate `coord delegate-only` (alias `coord lock`), and prompt-count reminders at 12 and 15 turns. Logs exceptions visibly (`DEGRADED`) to `~/.local/share/coord/guard/guard_errors.log`.
+2. **Role-drift guard (`hooks/coord_guard.py`)** — locks chats started with `/coord` so the coordinator dispatches instead of slipping into product edits. Supports expiring overrides (`coord hands-on 30m: <reason>`, alias `coord unlock 30m: <reason>`), immediate `coord delegate-only` (alias `coord lock`), and context-token limits (warning at 110k, rotation lock at 140k; prompt and dispatch counts never lock or nudge). Logs exceptions visibly (`DEGRADED`) to `~/.local/share/coord/guard/guard_errors.log`.
 3. **Auto-snapshot (`bin/snapshot.py` + `hooks/auto_snapshot.py`)** — regenerates `HANDOFF.md` on `PostToolUse` / `Stop` (or via `--scan` / macOS `launchd` `WatchPaths` / Linux `systemd` path unit) using SHA-256 content hashes. Reports `dirty: unknown` if `git status` fails (never false `dirty: 0`), warns on malformed rows or incomplete `Done` evidence, and nudges on `Stop` if a worker was dispatched without updating the bound board.
 4. **`ROLLUP.md`** (optional). Lead boards with a `- **Parent umbrella:** <path>` header feed the master board's summary table, maintained by `auto_snapshot.py`.
 
@@ -26,7 +26,7 @@ Heavy SQLite ledgers and strict ceremony slow down supervised work and spawn thr
 - **Stage 0 Plan Gate.** The Coordinator shows the Mind Map in chat and uses an interactive prompt for owner approval. The Coordinator or Lead opens an interactive, clickable or writable prompt on its own thread whenever it needs an owner decision.
 - **Three tiers.** The Coordinator owns the master board and Mind Map. For two or more distinct workstreams, the Coordinator launches one Lead thread per workstream. Each Lead owns its own board and dispatches disposable Workers and independent Verifiers via `delegate_task` in isolated worktrees. Use different provider families for Workers and Verifiers whenever possible.
 - **Zero-token Mind Map.** `bin/mindmap.py` turns `BOARD.md` into a self-contained interactive `MINDMAP.html`. List Lead boards in a `## Lead boards` or `## Groups` table with a `Board path` or `Board slug` column to include their counts, status and last update. Pass `--rollup` to also find sibling boards with a matching `Parent umbrella` header. The Coordinator refreshes the map at Lead milestones and on handoff or rotation.
-- **Wave Break and rotation.** End the turn after dispatching a wave or recording its receipts so Codex and other Stop-hook harnesses can snapshot and generate handoffs. Around 140k tokens or 8-12 dispatches, the Coordinator and each Lead drain their wave, archive older verified jobs and continue in a fresh `/coord <slug>` thread.
+- **Wave Break and rotation.** End the turn after dispatching a wave or recording its receipts so Codex and other Stop-hook harnesses can snapshot and generate handoffs. Around 140k context tokens, the Coordinator and each Lead drain their wave, archive older verified jobs and continue in a fresh `/coord <slug>` thread.
 - **More harnesses.** `install.py` accepts `--harness antigravity` and `--harness gemini`, plus `--install-launchd` for a macOS `WatchPaths` watcher.
 
 Plan, routing, and rotation are coordinator instructions in `SKILL.md`, not mechanically enforced.
@@ -42,7 +42,7 @@ coord-board/
     install.py           # Idempotent hook & SKILL.md installer, --install-launchd, --uninstall-launchd, --doctor, --uninstall
   hooks/
     coord_guard.py       # /coord drift guard, expiring overrides, --check-session, DEGRADED logging
-    auto_snapshot.py     # Zero-token auto-snapshot, lint warnings, dispatch nudge, ROLLUP.md
+    auto_snapshot.py     # Zero-token auto-snapshot, lint warnings, stale-board reminder, ROLLUP.md
   templates/
     BOARD.md             # Starter board template
   docs/
@@ -121,7 +121,7 @@ Zero tokens, zero polling.
 ## Cost & requirements
 
 - **Python 3.9+ stdlib only** (no `pip install`).
-- **0 LLM tokens** on normal runs; hooks print a short 1-line message only when a board row is broken, `Done` evidence fails completeness lint, or a worker was dispatched without updating the board, plus a 1-line tip to archive (more than 8 `Done` rows) or to drain and rotate (8 or more dispatches in one coord chat). Each tip shows once, then again only after another 4 rows or dispatches.
+- **0 LLM tokens** on normal runs; hooks print a short 1-line message only when a board row is broken, `Done` evidence fails completeness lint, or a worker was dispatched without updating the board, plus a 1-line tip to archive (more than 8 `Done` rows). It shows once, then again only after another 4 rows.
 - Normal (non-`/coord`) chats skip the boards directory entirely (~1 ms exit).
 
 ## License

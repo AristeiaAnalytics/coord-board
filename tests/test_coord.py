@@ -772,21 +772,11 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(entry["reason"], "tweak error copy")
         self.assertEqual(entry["duration_seconds"], 1800)
 
-    def test_wake_nudges_at_12_and_15(self):
-        self.guard.handle(
-            "claude",
-            {"session_id": "w1", "hook_event_name": "UserPromptSubmit", "prompt": "/coord start"},
-        )
-        notes = []
-        for i in range(15):
-            r = self.guard.handle(
-                "claude",
-                {"session_id": "w1", "hook_event_name": "UserPromptSubmit", "prompt": f"update {i+1}"},
-            )
-            notes.append(r["hookSpecificOutput"]["additionalContext"] if r else "")
-        self.assertEqual(notes[10], "")
-        self.assertIn("Snapshot due (wake 12)", notes[11])
-        self.assertIn("Context heavy (wake 15)", notes[14])
+    def test_wake_count_never_nudges(self):
+        ev = {"session_id": "w1", "hook_event_name": "UserPromptSubmit", "prompt": "/coord start"}
+        self.guard.handle("claude", ev)
+        for i in range(30):
+            self.assertIsNone(self.guard.handle("claude", {**ev, "prompt": f"update {i}"}))
 
     def test_antigravity_explicit_allow_preserved(self):
         proc = subprocess.run(
@@ -840,7 +830,7 @@ class GuardTests(unittest.TestCase):
         long_prompt = "/coord " + ("x" * 200)
         self.guard.handle("antigravity", {"conversationId": "ag2", "lastUserInput": long_prompt})
         self.guard.handle("antigravity", {"conversationId": "ag2", "lastUserInput": long_prompt})
-        self.assertEqual(self.guard.read_state("ag2", ".wakes"), "0")
+        self.assertEqual(self.guard.effective_mode("ag2"), "locked")
 
     def test_corrupt_payload_emits_degraded_diagnostic(self):
         env = dict(os.environ)
@@ -979,8 +969,7 @@ Handoff stays fresh.
                         self.assertIn(f"Lead-thread check: {n + 1}", json.dumps(result))
                     else:
                         self.assertIsNone(result)
-            self.assertIn("Context check: 8 dispatches", json.dumps(result))
-            self.assertIn("fresh /coord chat", json.dumps(result))
+            self.assertNotIn("Context check", json.dumps(result))
             self.assertFalse(Path(str(lock) + ".wakes").exists())
             lock.write_text("unlocked:9999999999")
             guard.handle(harness, pre)
@@ -1030,17 +1019,14 @@ Handoff stays fresh.
         self._write_board(board.parent.name)
         board.write_text(board.read_text().replace("## Log", "".join(map(done_row, range(count))) + "\n## Log"))
 
-    def test_dispatch_tip_fires_once_per_step_not_every_tool_call(self):
+    def test_dispatch_count_never_tips(self):
         for harness in ("claude", "codex", "gemini", "antigravity"):
             sid = "spam-" + harness
             lock = self.auto.session_file(sid, harness=harness)
             lock.write_text("locked")
-            fired = []
-            for count in (7, 8, 9, 11, 12, 15, 16):
+            for count in (8, 12, 16, 99):
                 Path(str(lock) + ".dispatches").write_text(str(count))
-                fired += [count for _ in range(5) if "Context check" in self._tool_call(harness, sid)]
-            self.assertEqual(fired, [8, 12, 16], harness)
-            self.assertEqual(Path(str(lock) + ".nudged_dispatch").stat().st_mode & 0o777, 0o600)
+                self.assertNotIn("Context check", self._tool_call(harness, sid))
 
     def test_done_tip_fires_once_per_step_and_again_after_archiving(self):
         for harness in ("claude", "antigravity"):
@@ -1055,31 +1041,14 @@ Handoff stays fresh.
                 fired += [count for _ in range(5) if "Done rows on" in self._tool_call(harness, sid)]
             self.assertEqual(fired, [9, 13, 9], harness)
 
-    def test_dispatch_tip_does_not_swallow_done_reset_after_archiving(self):
-        for harness in ("claude", "antigravity"):
-            sid = "both-drop-" + harness
-            lock = self.auto.session_file(sid, harness=harness)
-            lock.write_text("locked")
-            board = self._write_board("drop-" + harness)
-            Path(str(lock) + ".board").write_text(str(board))
-            self._set_done(board, 17)
-            self.assertIn("17 Done rows on", self._tool_call(harness, sid))
-            # Dispatch milestone and archive land on the same tool call.
-            Path(str(lock) + ".dispatches").write_text("8")
-            self._set_done(board, 3)
-            self.assertIn("Context check", self._tool_call(harness, sid))
-            self._set_done(board, 9)
-            self.assertIn("9 Done rows on", self._tool_call(harness, sid))
-
-    def test_both_tips_and_every_unbound_board_are_delivered_once(self):
+    def test_every_unbound_board_done_tip_is_delivered_once(self):
         lock = self.auto.session_file("both", harness="claude")
         lock.write_text("locked")
-        Path(str(lock) + ".dispatches").write_text("8")
         Path(str(lock) + ".nudged_done").write_text("not json")
         for slug in ("one", "two"):
             self._set_done(self._write_board(slug), 9)
         seen = "".join(self._tool_call("claude", "both") for _ in range(8))
-        for tip in ("Context check", "Done rows on one", "Done rows on two"):
+        for tip in ("Done rows on one", "Done rows on two"):
             self.assertEqual(seen.count(tip), 1, tip)
 
     def _guard_event(self, sid, event, **kwargs):
@@ -1571,19 +1540,37 @@ class RotationGateTests(unittest.TestCase):
             log_text = (sd / "guard_errors.log").read_text(encoding="utf-8")
             self.assertEqual(log_text.count("missing transcript_path"), 1)
 
-    def test_wake_stop_blocks_new_dispatch_without_transcript(self):
+    def test_stale_counts_at_low_context_are_ignored_and_kept(self):
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td) / "guard"
             sd.mkdir()
-            guard = load_module("coord_guard_wstop", ROOT / "hooks" / "coord_guard.py")
-            lock = Path(guard.state_path("cl1", state_dir=str(sd)))
-            lock.write_text("locked", encoding="utf-8")
-            Path(str(lock) + ".wakes").write_text("15", encoding="utf-8")
-
-            disp = {"session_id": "cl1", "hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "w1", "tool_input": {}}
+            guard = load_module("coord_guard_stale", ROOT / "hooks" / "coord_guard.py")
+            tp = Path(td) / "claude.jsonl"
+            tp.write_text(json.dumps({"message": {"usage": {"input_tokens": 5000}}}) + "\n", encoding="utf-8")
+            for harness in ("claude", "codex"):
+                sid = "stale-" + harness
+                lock = Path(guard.state_path(sid, state_dir=str(sd)))
+                lock.write_text("locked", encoding="utf-8")
+                stale = {".wakes": "99", ".dispatches": "99", ".nudged_dispatch": "96", ".has_leads": "1"}
+                for suffix, value in stale.items():
+                    Path(str(lock) + suffix).write_text(value, encoding="utf-8")
+                base = {"session_id": sid, "transcript_path": str(tp) if harness == "claude" else str(Path(td) / "none")}
+                disp = {**base, "hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "d1", "tool_input": {}}
+                self.assertEqual(self._run_guard(harness, disp, sd).stdout.strip(), "")
+                prompt = {**base, "hook_event_name": "UserPromptSubmit", "prompt": "carry on"}
+                self.assertEqual(self._run_guard(harness, prompt, sd).stdout.strip(), "")
+                edit = {**base, "hook_event_name": "PreToolUse", "tool_name": "Write", "cwd": td,
+                        "tool_input": {"file_path": str(Path(td) / "app.py")}}
+                out = json.loads(self._run_guard(harness, edit, sd).stdout)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn("do not do worker jobs", out["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(Path(str(lock) + ".wakes").read_text(), "99")
+            # Genuine context limit still locks the same recovered session.
+            tp.write_text(json.dumps({"message": {"usage": {"input_tokens": 141000}}}) + "\n", encoding="utf-8")
+            disp = {"session_id": "stale-claude", "transcript_path": str(tp), "hook_event_name": "PreToolUse",
+                    "tool_name": "Agent", "tool_use_id": "d2", "tool_input": {}}
             out = json.loads(self._run_guard("claude", disp, sd).stdout)
-            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
-            self.assertIn("wake 15", out["hookSpecificOutput"]["permissionDecisionReason"])
+            self.assertIn("141,000 tokens", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_check_codex_trust_flags_untrusted_and_disabled(self):
         with tempfile.TemporaryDirectory() as td:

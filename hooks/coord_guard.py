@@ -8,8 +8,8 @@ Features:
   1. Expiring overrides: `coord hands-on 30m: <reason>` (alias: `coord unlock 30m: <reason>`,
      default 30m, clamped 1m..4h) plus immediate `coord delegate-only` (alias: `coord lock`).
      Logs timestamp, session, expiry, and reason to STATE_DIR/unlocks.log (0600).
-  2. Prompt-count reminders (`<sid>.wakes`) while locked: gentle snapshot nudge at 12-14
-     and compact/hand-off reminder at 15+. (Measures prompt count, not token usage.)
+  2. Context limits from the transcript's token count: warn at 110k, hard-lock for rotation
+     at 140k. Prompt (wake) and dispatch counts never warn about rotation or lock.
   3. Visible DEGRADED diagnostic logged to STATE_DIR/guard_errors.log (0600) if a locked
      session hits an internal exception.
 """
@@ -34,8 +34,6 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("COORD_GUARD_DIR") or os.path.join(HOME, ".local/share/coord/guard")
 UNLOCK_LOG = os.path.join(STATE_DIR, "unlocks.log")
 DEFAULT_UNLOCK_SECONDS = 30 * 60
-WAKE_WARN = 12
-WAKE_STOP = 15
 TOKEN_WARN = 110_000
 TOKEN_STOP = 140_000
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
@@ -218,7 +216,7 @@ def _note_missing_transcript(sid, harness):
     append_private_file(
         ERROR_LOG,
         f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} [{harness}] "
-        f"missing transcript_path for locked session {sid}; falling back to wake cap ({WAKE_STOP}) only.\n",
+        f"missing transcript_path for locked session {sid}; context limits cannot be checked.\n",
     )
 
 
@@ -230,12 +228,6 @@ def rotation_check(sid, harness, d):
     tok = latest_tokens(harness, tp)
     if tok >= TOKEN_STOP:
         return "block", ROTATE_MESSAGE.format(reason=f"~{tok:,} tokens, cap {TOKEN_STOP:,}")
-    try:
-        wakes = int(read_state(sid, ".wakes") or 0)
-    except ValueError:
-        wakes = 0
-    if wakes >= WAKE_STOP:
-        return "block", ROTATE_MESSAGE.format(reason=f"wake {wakes}, cap {WAKE_STOP}")
     if tok >= TOKEN_WARN:
         return "warn", f"Snapshot/rotation soon (~{tok:,} tokens; hard-locks for rotation at {TOKEN_STOP:,})."
     return "", ""
@@ -370,24 +362,6 @@ def parse_unlock(prompt):
     return seconds, (reason or "unspecified").strip()
 
 
-def bump_wake(sid):
-    n = int(read_state(sid, ".wakes") or 0) + 1
-    write_state(sid, str(n), ".wakes")
-    return n
-
-
-def wake_note(n):
-    if n >= WAKE_STOP:
-        return (
-            f"Context heavy (wake {n}): run snapshot.py now. "
-            "If workers are still running here, compact after snapshot. "
-            "If idle, hand off to a fresh /coord chat from HANDOFF.md."
-        )
-    if n >= WAKE_WARN:
-        return f"Snapshot due (wake {n}): run snapshot.py before your next dispatch batch."
-    return ""
-
-
 def on_prompt(sid, prompt, now=None):
     """Only the owner's prompt reaches this. Returns (status, note)."""
     if not isinstance(prompt, str):
@@ -405,16 +379,10 @@ def on_prompt(sid, prompt, now=None):
         mins = round(duration_s / 60)
         return "unlocked", f"Coordinator guard lifted for {mins}m (reason: {reason}). Auto-relocks on expiry or next /coord."
     if START.match(PASTE_TAG.sub("", prompt).lstrip()):
-        was_locked = effective_mode(sid, now=now) == "locked"
         write_state(sid, "locked")
-        if not was_locked:
-            write_state(sid, "0", ".wakes")
-            return "locked", ""
-        n = bump_wake(sid)
-        return "locked", wake_note(n)
+        return "locked", ""
     if effective_mode(sid, now=now) == "locked":
-        n = bump_wake(sid)
-        return "locked", wake_note(n)
+        return "locked", ""
     return "", ""
 
 
@@ -665,7 +633,6 @@ def handle(harness, d, now=None):
         return None
     if tool == "Skill" and str(args.get("skill") or "") in ("coord", "coord-hybrid", "coord-board") and not effective_mode(sid, now=now):
         write_state(sid, "locked")
-        write_state(sid, "0", ".wakes")
         return None
     if effective_mode(sid, now=now) != "locked" or (harness == "gemini" and int(read_state(sid, ".agents") or 0) > 0):
         return None
