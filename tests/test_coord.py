@@ -1415,6 +1415,75 @@ Done.
         self.assertEqual(data, {"matches": [boards[-1]], "all": boards})
         self.assertEqual(self._discover("--name", "docs", check=False).returncode, 1)
 
+    def _automatic(self):
+        self._register(self._registry())
+        (self.boards_dir.parent / "auto-classify").touch()
+
+    def _rows(self, *args):
+        data = json.loads(self._discover(*args, "--json").stdout)
+        return {b["slug"]: b for b in data["matches"]}
+
+    def _child(self, name, parent, repo="none"):
+        self._write_board(name, repo, "Todo")
+        path = self.boards_dir / name / "BOARD.md"
+        path.write_text(f"- **Parent umbrella:** {parent}\n" + path.read_text())
+
+    def test_auto_nested_and_parent_chain(self):
+        self._automatic()
+        nested = self.repo_a / "nested"
+        nested.mkdir()
+        projects = self._registry()
+        projects["b"]["root"] = str(nested)
+        self._register(projects)
+        self._write_board("root", nested, "Doing")
+        self._child("child", "../root/BOARD.md")
+        self._child("aa", "child")
+        self._child("absolute", self.boards_dir / "root" / "BOARD.md")
+        rows = self._rows("--cwd", nested)
+        self.assertEqual(set(rows), {"root", "child", "aa", "absolute"})
+        for b in rows.values():
+            self.assertEqual((b["state"], b["project"]), ("current", "b"))
+
+    def test_auto_ambiguity_and_holds(self):
+        self._automatic()
+        self._child("x", "y")
+        self._child("y", "x")
+        self._child("missing", "absent", self.repo_a)
+        self._child("conflict", "alpha-docs", self.repo_b)
+        self._child("paused", "alpha")
+        self._write_board("mixed", f"{self.repo_a}, {self.repo_b}", "Done")
+        self._write_board("unknown", f"{self.repo_a}, {self.repo_b / 'missing'}", "Todo")
+        self._write_board("orphan", "none", "Todo")
+        flagged = self._rows("--review")
+        self.assertEqual(set(flagged), {"x", "y", "missing", "conflict", "mixed", "unknown", "orphan", "paused"})
+        self.assertTrue(all(b["state"] == "unclassified" and not b["project"] for b in flagged.values()))
+        self.assertNotIn("alpha", self._rows())
+        self.assertEqual(self._rows("--include-inactive")["beta"]["state"], "history")
+
+    def test_auto_review_never_retires(self):
+        self._automatic()
+        self._write_board("done", self.repo_a, "Done")
+        self._write_board("bad", self.repo_a, "Done")
+        path = self.boards_dir / "bad" / "BOARD.md"
+        path.write_text(path.read_text().replace("## Log", "| broken |\n## Log"))
+        os.utime(self.boards_dir / "alpha-docs" / "BOARD.md", (1, 1))
+        self.assertEqual(set(self._rows("--review")), {"done", "alpha-docs"})
+        self.assertEqual(self._rows()["done"]["state"], "current")
+        parent = self.boards_dir.parent
+        registry = (parent / "projects.json").read_bytes()
+        env = dict(os.environ, COORD_BOARDS_DIR=str(self.boards_dir))
+        run_script("bin/classification.py", env=env)
+        self.assertEqual((parent / "projects.json").read_bytes(), registry)
+        report = json.loads((parent / "classification.json").read_text())
+        self.assertEqual(report["automatic"]["done"], "a")
+        self.assertEqual(report["review"]["alpha-docs"], ["idle 30 days"])
+        projects = self._registry()
+        projects["a"]["boards"]["done"] = {"state": "history", "purpose": "Closed manually"}
+        self._register(projects)
+        self.assertNotIn("done", self._rows())
+        run_script("bin/classification.py", env=env)
+        self.assertNotIn("done", json.loads((parent / "classification.json").read_text())["automatic"])
+
     def test_legacy_picker_without_registry(self):
         board = self.boards_dir / "alpha" / "BOARD.md"
         board.write_text("- **Picker boards:** alpha-docs\n" + board.read_text())

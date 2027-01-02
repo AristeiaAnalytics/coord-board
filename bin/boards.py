@@ -21,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import snapshot  # noqa: E402
+import classification  # noqa: E402
 
 PICKER_LINE_RE = re.compile(r"^- \*\*Picker boards:\*\*[ \t]*(.*)$", re.MULTILINE)
 
@@ -29,20 +30,20 @@ def boards_dir():
     return Path(os.environ.get("COORD_BOARDS_DIR") or Path.home() / ".local/share/coord/boards")
 
 
-def load_board_info(board_path):
+def load_board_info(board_path, automatic=False):
     try:
         text = board_path.read_text(encoding="utf-8")
     except OSError:
         return None
     sections = snapshot.parse_sections(text)
-    jobs, _ = snapshot.parse_jobs(sections.get("Jobs", ""))
+    jobs, warnings = snapshot.parse_jobs(sections.get("Jobs", ""))
     counts = {s: 0 for s in snapshot.STATUSES}
     for job in jobs:
         if job["status"] in counts:
             counts[job["status"]] += 1
     repos = [str(Path(r).resolve()) for r in snapshot.parse_repos_from_board(text)]
     picker = PICKER_LINE_RE.search(text)
-    return {
+    info = {
         "slug": board_path.parent.name,
         "board": str(board_path),
         "handoff": str(board_path.parent / "HANDOFF.md"),
@@ -50,15 +51,18 @@ def load_board_info(board_path):
         "picker": [s.strip().strip("`").lower() for s in picker.group(1).split(",") if s.strip()] if picker else [],
         "counts": counts,
     }
+    if automatic:
+        info["_metadata"] = classification.metadata(board_path, text, jobs, warnings)
+    return info
 
 
-def list_boards(root=None):
+def list_boards(root=None, automatic=False):
     base = Path(root) if root is not None else boards_dir()
     if not base.is_dir():
         return []
     items = []
     for bp in sorted(base.glob("*/BOARD.md")):
-        info = load_board_info(bp)
+        info = load_board_info(bp, automatic)
         if info is not None:
             items.append(info)
     return items
@@ -163,7 +167,7 @@ def project_for(path, projects):
     return best
 
 
-def classify(boards, projects):
+def classify(boards, projects, automatic=False):
     entries = {name.casefold(): (slug, entry) for slug, project in projects.items()
                for name, entry in project["boards"].items()}
     inferred = {}
@@ -172,6 +176,8 @@ def classify(boards, projects):
         if key in entries:
             slug, entry = entries[key]
             board.update(project=slug, state=entry["state"], purpose=entry["purpose"])
+        elif automatic:
+            board.update(project=None, state="unclassified", purpose="")
         else:
             for repo in board["repos"]:
                 if repo not in inferred:
@@ -179,6 +185,8 @@ def classify(boards, projects):
             owners = {inferred[r] for r in board["repos"]} - {None}
             board.update(project=owners.pop() if len(owners) == 1 else None,
                          state="unclassified", purpose="")
+    if automatic:
+        classification.resolve(boards, projects, project_for)
 
 
 def show_projects(projects, boards, as_json):
@@ -197,6 +205,8 @@ def show_projects(projects, boards, as_json):
 def format_summary(b):
     c = b["counts"]
     label = b["slug"]
+    if b.get("review"):
+        label += " (" + ", ".join(b["review"]) + ")"
     if "state" in b:
         label += f" [{b['project'] or 'unassigned'} / {b['state']}]"
         if b["purpose"]:
@@ -211,6 +221,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", help="Directory to match against project roots or Repo(s)")
     parser.add_argument("--name", help="Board slug or substring to match")
+    parser.add_argument("--review", action="store_true", help="List classification and lifecycle flags")
     parser.add_argument("--list", action="store_true", help="List visible boards")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     group = parser.add_mutually_exclusive_group()
@@ -226,16 +237,19 @@ def main(argv=None):
     if args.project is not None and args.project not in (projects or {}):
         parser.error(f"unknown project {args.project!r} in {path}")
 
-    boards = list_boards()
+    automatic = projects is not None and (path.parent / "auto-classify").is_file()
+    boards = list_boards(automatic=automatic)
     hidden = set()
     if projects is not None:
-        classify(boards, projects)
+        classify(boards, projects, automatic)
         if not args.include_inactive:
             hidden = {name.casefold() for p in projects.values() for name, entry in p["boards"].items()
                       if entry["state"] in ("parked", "history")}
             boards = [b for b in boards if b["slug"].casefold() not in hidden]
         if args.project:
             boards = [b for b in boards if b["project"] == args.project]
+    if args.review:
+        boards = [b for b in boards if b.get("review")]
     if args.projects:
         show_projects(projects or {}, boards, args.json)
         return 0
@@ -263,6 +277,9 @@ def main(argv=None):
         return 0
 
     if not matches:
+        if args.review and not args.name:
+            print("No boards flagged for review.")
+            return 0
         if boards:
             print("No direct match. Available boards:")
             for i, b in enumerate(boards, 1):

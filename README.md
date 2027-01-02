@@ -118,6 +118,14 @@ Use unique absolute roots and assign each board slug once. An empty project uses
 - `python3 -B bin/boards.py --list` shows current boards and unclassified boards. New boards stay visible and appear under a project when their Repo(s) identify one project.
 - `python3 -B bin/boards.py --name search-index --include-inactive` also searches parked and history boards. Both states are hidden by default, even for exact names. The flag works with all discovery modes. It does not change board state or authorise work.
 
+## Automatic classification
+
+Create an empty `auto-classify` file beside `projects.json` to opt in. The picker computes automatic entries on every read. Explicit registry entries always win. New boards become current when all declared repo paths identify the same project or a current parent provides that project. The deepest registered root wins. Use a parent slug, an absolute path or a relative path such as `../parent/BOARD.md`. Missing or conflicting information, circular ancestry and inactive parents require review.
+
+Use `python3 -B bin/boards.py --review` to see unresolved assignments, current boards with all jobs Done and boards whose file has been idle for 30 days. A flag never changes lifecycle or grants permission. Confirm a project or manually park or retire a board by setting an explicit entry with its purpose and state in the registry. Removing the opt-in file restores the original discovery behaviour.
+
+For a scheduled inventory, run `python3 -B bin/classification.py` nightly. It atomically replaces only the generated `classification.json` beside the registry. The picker never relies on that snapshot. New boards are visible immediately without a scheduled run.
+
 ## Uninstall & privacy
 
 Remove hooks cleanly (creates a backup first; use the same `--harness` you installed):
