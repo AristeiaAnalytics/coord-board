@@ -24,9 +24,9 @@ Heavy SQLite ledgers and strict ceremony slow down supervised work and spawn thr
 ## Coordination in v0.3
 
 - **Stage 0 Plan Gate.** The Coordinator shows the Mind Map in chat and uses an interactive prompt for owner approval. The Coordinator or Lead opens an interactive, clickable or writable prompt on its own thread whenever it needs an owner decision.
-- **Three tiers.** The Coordinator owns the master board and Mind Map. For two or more distinct workstreams, the Coordinator launches one Lead thread per workstream. Each Lead owns its own board and dispatches disposable Workers and independent Verifiers via `delegate_task` in isolated worktrees. Use different provider families for Workers and Verifiers whenever possible.
+- **Project hierarchy.** A project groups initiatives. Each initiative has one master board and Mind Map owned by its Coordinator. Each board has one writer. For two or more distinct workstreams, the Coordinator launches one Lead thread per workstream. A Lead can own an optional subboard. Each Lead dispatches disposable Workers and independent Verifiers via `delegate_task` in isolated worktrees. Use different provider families for Workers and Verifiers whenever possible.
 - **Zero-token Mind Map.** `bin/mindmap.py` turns `BOARD.md` into a self-contained interactive `MINDMAP.html`. List Lead boards in a `## Lead boards` or `## Groups` table with a `Board path` or `Board slug` column to include their counts, status and last update. Pass `--rollup` to also find sibling boards with a matching `Parent umbrella` header. The Coordinator refreshes the map at Lead milestones and on handoff or rotation.
-- **Wave Break and rotation.** End the turn after dispatching a wave or recording its receipts so Codex and other Stop-hook harnesses can snapshot and generate handoffs. Around 140k context tokens, the Coordinator and each Lead drain their wave, archive older verified jobs and continue in a fresh `/coord <slug>` thread.
+- **Wave Break and rotation.** End the turn after dispatching a wave or recording its receipts so Codex and other Stop-hook harnesses can snapshot and generate handoffs. Around 140k context tokens, drain the wave. Board writers archive older verified jobs and continue in a fresh `/coord <slug>` thread. Leads without a subboard report milestones and rotation handoffs to the Coordinator, who records status, evidence, blockers and next steps on the master board and briefs the replacement Lead.
 - **More harnesses.** `install.py` accepts `--harness antigravity` and `--harness gemini`, plus `--install-launchd` for a macOS `WatchPaths` watcher.
 
 Plan, routing, and rotation are coordinator instructions in `SKILL.md`, not mechanically enforced.
@@ -80,7 +80,7 @@ coord-board/
    cp templates/BOARD.md ~/.local/share/coord/boards/my-project/BOARD.md
    ```
 5. Start or resume with zero paths to remember:
-   - Run **`/coord`** inside the project folder to match the board from `- **Repo(s):**` via `bin/boards.py --cwd .` (or see a numbered list if 0 or >1 match).
+   - Run **`/coord`** inside the project folder to match the registered project or `- **Repo(s):**` via `bin/boards.py --cwd .` (or see a numbered list if 0 or >1 match).
    - Run **`/coord <name>`** to jump straight to a specific board (exact match, or lists candidates if ambiguous).
    - Run **`/handoff`** inside a warm `/coord` chat to refresh `HANDOFF.md`, check for running workers, and print the short `/coord <slug>` line for the next chat.
 6. See the whole board as an interactive radial mind map: the goal in the centre, a branch per Lead board and per status, and a card per job. Tap anything for its full text, or switch to `List`. This writes `MINDMAP.html` beside the board; use `--out <path>` or `--stdout` to send it elsewhere, and re-run it after the board changes:
@@ -91,6 +91,32 @@ coord-board/
    ```bash
    python3 -B bin/snapshot.py --board ~/.local/share/coord/boards/my-project/BOARD.md --archive-done
    ```
+
+## Project discovery
+
+The optional registry lives at `~/.local/share/coord/projects.json`, beside the boards directory. With `COORD_BOARDS_DIR` set, use its parent directory. The CLI reads this file without changing it. Without it, existing Repo(s) and name lookups work as before.
+
+```json
+{
+  "projects": {
+    "sample-project": {
+      "root": "/absolute/path",
+      "title": "Sample Project",
+      "boards": {
+        "search-index": {"state": "current", "purpose": "Index documents"}
+      }
+    }
+  }
+}
+```
+
+Use unique absolute roots and assign each board slug once. An empty project uses `"boards": {}`. Invalid registries stop discovery with an error.
+
+- `python3 -B bin/boards.py --projects` lists every registered project and its visible board count, including zero.
+- `python3 -B bin/boards.py --project sample-project` lists boards with their state, purpose and job counts. Add `--json` for structured results.
+- `python3 -B bin/boards.py --cwd .` selects the most specific registered root, including in linked Git worktrees. Outside registered roots it falls back to board Repo(s).
+- `python3 -B bin/boards.py --list` shows current boards and unclassified boards. New boards stay visible and appear under a project when their Repo(s) identify one project.
+- `python3 -B bin/boards.py --name search-index --include-inactive` also searches parked and history boards. Both states are hidden by default, even for exact names. The flag works with all discovery modes. It does not change board state or authorise work.
 
 ## Uninstall & privacy
 

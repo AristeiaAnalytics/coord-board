@@ -7,10 +7,12 @@ description: "Stepped-down coordination with a Stage 0 Mind Map, Lead boards, cr
 
 ## Roles
 
+A project groups initiatives. Each initiative has one master board. Lead threads run workstreams beneath it and dispatch Workers and independent Verifiers. Lead subboards are optional.
+
 The **owner** approves the Stage 0 Mind Map and answers real gates through the host's interactive input prompts.
 
 1. **Coordinator** owns the top thread, master `BOARD.md` and `MINDMAP.html`. Keep context lean and route work. For two or more distinct workstreams, launch one persistent **Lead** thread per workstream with `t3_thread_launch` (or the host equivalent). Route ticket-level builds and extended design Q&A to the Lead. Direct `delegate_task` calls are only for Stage 0 recon or a single workstream; once recon turns into 2+ workstreams (even after a mid-thread model switch), step up to Lead threads first.
-2. **Lead** owns a workstream end to end and is the sole writer of its `boards/<slug>/BOARD.md`. Dispatch disposable Workers and independent Verifiers, run fix loops within the approved scope, rotate at about 140k tokens, and send the Coordinator short milestone summaries with status, evidence and next action.
+2. **Lead** owns a workstream end to end and is the sole writer of its subboard if it has one. Dispatch disposable Workers and independent Verifiers, run fix loops within the approved scope, rotate at about 140k tokens, and send the Coordinator short milestone summaries with status, evidence and next action.
 3. **Worker** builds or fixes one job. **Verifier** independently checks its finish test. Use disposable cross-provider `delegate_task` jobs in isolated worktrees, with logs on disk and receipts of at most 10 lines.
 
 The Coordinator and Leads dispatch and review evidence. Route implementation, heavy tests, commits and deploys through Workers within the approved scope.
@@ -21,7 +23,9 @@ The Coordinator and Leads dispatch and review evidence. Route implementation, he
 
 - **`/coord`** (no name): run `python3 -B <coord-board>/bin/boards.py --cwd .` to match the board for the current folder automatically. If 1 matches, read its `BOARD.md` and `HANDOFF.md` and carry on. If none match or several match, use an interactive input prompt to request a board or let the owner select one.
 - **`/coord <name>`**: run `python3 -B <coord-board>/bin/boards.py --name <name>` to jump straight to that board.
-- **`/handoff`** (inside a warm `/coord` chat): skip writing a long transcript summary. Update `BOARD.md`, run `bin/snapshot.py`, check whether any workers still report to this thread (if yes, let them finish first, or compact per section 10), and print the exact short resume line (`/coord <slug>`).
+- **Project discovery.** With the optional external `projects.json` beside the boards directory, use `bin/boards.py --projects` for all projects, including empty ones, and `--project SLUG` for visible boards and their purposes. The most specific project root wins, including in linked worktrees. Without a registry, use the existing Repo(s) and slug lookup. Check unclassified boards before creating a new one. Parked and history boards require `--include-inactive` even by exact name. Discovery grants no approval to resume.
+- **Lead without a subboard.** For handoff or rotation, send the Coordinator the workstream status, evidence, blockers and next action. Only the Coordinator updates the master board and its handoff.
+- **`/handoff`** (board writer in a warm `/coord` chat): skip writing a long transcript summary. Update `BOARD.md`, run `bin/snapshot.py`, check whether any workers still report to this thread (if yes, let them finish first, or compact per section 10), and print the exact short resume line (`/coord <slug>`).
 - **Cold restart** (chat crashed or went idle overnight): do not wake the old chat. Open a fresh thread, run `/coord` (or `/coord <slug>`), verify live workers and `git status -sb` first so nothing is double-launched, then carry on.
 
 ## 2. One writer per board (outside git branches)
@@ -29,9 +33,9 @@ The Coordinator and Leads dispatch and review evidence. Route implementation, he
 Keep the single source of truth at:
 `~/.local/share/coord/boards/<slug>/BOARD.md`
 
-- Keep one master board per initiative and one Lead board per major workstream when the initiative needs Leads.
-- The Coordinator edits the master board and each Lead edits its own board. Workers and Verifiers return receipts to their dispatcher.
-- In the master board, list Leads under `## Lead boards` or `## Groups` with a `Board path` or `Board slug` column. Use a sibling board slug or a path relative to the master board directory. Refresh the master Mind Map when Leads hit milestones and at handoff or rotation.
+- Keep one master board per initiative. Add a Lead subboard only when a workstream needs separate tracking.
+- Only the Coordinator edits the master board. A Lead without a subboard reports job changes and receipts to the Coordinator for recording. Workers and Verifiers return receipts to their dispatcher.
+- In the master board, list optional subboards under `## Lead boards` or `## Groups` with a `Board path` or `Board slug` column. Use a sibling board slug or a path relative to the master board directory. Refresh the master Mind Map when Leads hit milestones and at handoff or rotation.
 - Statuses: `Todo`, `Doing`, `Review`, `Blocked`, `Done`.
 - Keep the `## Jobs` heading and its exact 8 columns: `ID | Job | Owner thread | Status | Paths / worktree | Finish test | Evidence | Next`. Never rename it (e.g. to `## Rows`) or drop columns, or `snapshot.py` parses 0 jobs.
 - `Done` means an independent Verifier checked the finish test and recorded evidence.
@@ -134,14 +138,16 @@ Always name which exact limit fired:
 **Wave Break for Codex and other Stop-hook harnesses.** End the turn cleanly after dispatching a wave or recording its receipts so `Stop` hooks can run auto-snapshot and auto-handoff between waves. Resume on the next completion or wake. Never chain hour-long waits across waves. Codex requires `trusted_hash` approval under `[hooks.state]` in `~/.codex/config.toml` for each hook entry before it executes.
 
 1. **Keep context lean.** Use at most 10 lines per receipt, keep raw logs on disk and avoid polling loops.
-2. **Snapshot between waves:** run `bin/snapshot.py` so real state lives on disk, not only in chat memory.
-3. **Coordinator and Lead rotation** is triggered by context size only: warning at about 110k tokens, rotation at about 140k. Wake and dispatch counts never trigger it. A Lead handles its own rotation:
+2. **Snapshot between waves.** Have the board writer run `bin/snapshot.py` before the next batch so real state lives on disk, not only in chat memory.
+3. **Coordinator and Lead rotation** depends only on context size. Warn at about 110k tokens and rotate at about 140k. Wake and dispatch counts never trigger rotation. A Lead without a subboard drains its wave and reports its handoff to the Coordinator. The Coordinator records it and gives the replacement Lead its workstream, evidence, next action and approved scope. The replacement continues reporting to the Coordinator without taking board ownership.
+
+   Board writers rotate as follows.
    - Stop dispatching new jobs. Let the active wave finish and record its receipts on `BOARD.md`.
    - Archive older `Done` rows to `ARCHIVE.md` and refresh `HANDOFF.md` with `--archive-done` (section 12).
    - The Coordinator refreshes the master Mind Map. A Lead sends its milestone or handoff summary to the Coordinator.
    - Launch a fresh replacement thread (e.g. `t3_thread_launch`). Give it `/coord <slug>`, its role, a pointer to `HANDOFF.md` and the current Authorised Envelope.
    - End the outgoing thread's work once the replacement starts. Keep one live writer per board. If the host cannot launch threads, print the `/coord <slug>` line for the owner.
-4. **Compact only** if active workers still depend on this thread as a relay. Snapshot first, then rotate at the next clean break.
+4. **Compact only** if active workers still depend on this thread as a relay. Have the board writer snapshot first, then rotate at the next clean break.
 
 ## 11. Guard and expiring unlocks
 

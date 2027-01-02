@@ -1393,6 +1393,84 @@ Done.
             encoding="utf-8",
         )
 
+    def _discover(self, *args, check=True):
+        env = dict(os.environ, COORD_BOARDS_DIR=str(self.boards_dir))
+        return run_script("bin/boards.py", *args, env=env, check=check)
+
+    def _registry(self):
+        return {
+            "a": {"title": "Project A", "root": str(self.repo_a), "boards": {
+                "alpha": {"state": "parked", "purpose": "Deferred"},
+                "alpha-docs": {"state": "current", "purpose": "Write docs"},
+                "beta": {"state": "history", "purpose": "Completed"}}},
+            "b": {"title": "Empty", "root": str(self.repo_b), "boards": {}},
+        }
+
+    def _register(self, projects):
+        (self.boards_dir.parent / "projects.json").write_text(json.dumps({"projects": projects}))
+
+    def test_cli_without_registry_preserves_legacy_shape_and_partial_exit(self):
+        data = json.loads(self._discover("--cwd", self.repo_b, "--json").stdout)
+        boards = boards_mod.list_boards(self.boards_dir)
+        self.assertEqual(data, {"matches": [boards[-1]], "all": boards})
+        self.assertEqual(self._discover("--name", "docs", check=False).returncode, 1)
+
+    def test_legacy_picker_without_registry(self):
+        board = self.boards_dir / "alpha" / "BOARD.md"
+        board.write_text("- **Picker boards:** alpha-docs\n" + board.read_text())
+        data = json.loads(self._discover("--cwd", self.repo_a, "--json").stdout)
+        self.assertEqual([b["slug"] for b in data["matches"]], ["alpha-docs"])
+
+    def test_registry_filters_and_never_redirects_hidden_exact_name(self):
+        self._register(self._registry())
+        for name in ("ALPHA", "beta"):
+            data = json.loads(self._discover("--name", name, "--json").stdout)
+            self.assertEqual(data["matches"], [])
+            self.assertEqual([b["slug"] for b in data["all"]], ["alpha-docs"])
+            self.assertEqual(self._discover("--name", name, check=False).returncode, 1)
+        self.assertIn("[a / current] Write docs", self._discover("--list").stdout)
+        data = json.loads(self._discover("--project", "a", "--include-inactive", "--json").stdout)
+        self.assertEqual([b["state"] for b in data["matches"]], ["parked", "current", "history"])
+        self.assertIn("Deferred", self._discover("--name", "alpha", "--include-inactive").stdout)
+        rows = json.loads(self._discover("--projects", "--json").stdout)["projects"]
+        self.assertEqual([r["boards"] for r in rows], [["alpha-docs"], []])
+        self.assertIn("Empty", self._discover("--projects").stdout)
+        self.assertIn("unknown project", self._discover("--project", "missing", check=False).stderr)
+
+    def test_nested_root_wins_even_when_empty_and_unclassified_boards_stay_visible(self):
+        projects = self._registry()
+        nested = self.repo_a / "nested"
+        nested.mkdir()
+        projects["b"]["root"] = str(nested)
+        self._register(projects)
+        self.assertEqual(json.loads(self._discover("--cwd", nested, "--json").stdout)["matches"], [])
+        self._write_board("new", nested, "Todo")
+        self._write_board("outside", self.repo_b, "Todo")
+        for args in [("--cwd", nested), ("--project", "b"), ("--cwd", self.repo_b)]:
+            matches = json.loads(self._discover(*args, "--json").stdout)["matches"]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["state"], "unclassified")
+            self.assertEqual(matches[0]["slug"], "outside" if self.repo_b in args else "new")
+
+    def test_bad_registry_fails_closed(self):
+        path = self.boards_dir.parent / "projects.json"
+        for raw in ["{", "[]", '{"projects": {}, "projects": {}}']:
+            path.write_text(raw)
+            result = self._discover("--list", check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(str(path), result.stderr)
+        for field, value in [("root", "relative"), ("root", str(self.repo_a)),
+                             ("boards", {"alpha": {"state": "current", "purpose": "Duplicate"}}),
+                             ("boards", {"other": {"state": "bad", "purpose": "Bad"}}),
+                             ("boards", {"other": {"state": "current"}})]:
+            projects = self._registry()
+            projects["b"][field] = value
+            self._register(projects)
+            result = self._discover("--json", check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(str(path), result.stderr)
+            self.assertFalse(result.stdout)
+
     def test_match_by_cwd_and_name(self):
         items = boards_mod.list_boards(self.boards_dir)
         self.assertEqual(len(items), 3)
@@ -1431,6 +1509,17 @@ Done.
             items = boards_mod.list_boards(self.boards_dir)
             matches = boards_mod.match_by_cwd(wt, items)
             self.assertEqual([m["slug"] for m in matches], ["wt-board"])
+
+            projects = self._registry()
+            projects["a"]["root"] = str(repo)
+            projects["b"]["root"] = str(repo / "pkg")
+            projects["b"]["boards"]["beta"] = projects["a"]["boards"].pop("beta")
+            (repo / "pkg").mkdir()
+            (wt / "pkg").mkdir()
+            self._register(projects)
+            for cwd, expected in [(wt, ["alpha", "alpha-docs", "wt-board"]), (wt / "pkg", ["beta"])]:
+                data = json.loads(self._discover("--cwd", cwd, "--include-inactive", "--json").stdout)
+                self.assertEqual([b["slug"] for b in data["matches"]], expected)
 
 
 class LeadNudgeTests(unittest.TestCase):
